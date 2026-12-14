@@ -12,6 +12,7 @@ import asyncssh
 
 from .const import (
     DEFAULT_POWER_PROBE_METHOD,
+    POWER_PROBE_TIMEOUT,
     PROBE_METHOD_HDPARM,
     PROBE_METHOD_SMARTCTL_SAT,
 )
@@ -38,6 +39,26 @@ _SMARTCTL_UNKNOWN = re.compile(
 )
 _SMARTCTL_AWAKE = frozenset({"ACTIVE or IDLE", "IDLE", "IDLE_A", "IDLE_B", "IDLE_C"})
 _SMARTCTL_ASLEEP = frozenset({"STANDBY", "STANDBY_Y", "STANDBY_Z", "SLEEP"})
+
+# Key exchange algorithms that cost a few milliseconds of CPU. Diffie-Hellman
+# group exchange is left out on purpose: the server sends its own prime, and
+# validating it takes about 0.2 s (2048 bit) to 30 s (8192 bit) of CPU while
+# holding the GIL. That froze the whole Home Assistant event loop during the
+# probe, and a worker thread would not help because of the GIL. The fixed
+# groups below are recognised by OpenSSL and validated instantly; group14-sha1
+# keeps old NAS firmware that lacks elliptic-curve key exchange working.
+FAST_KEX_ALGS = (
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "curve448-sha512",
+    "ecdh-sha2-nistp521",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp256",
+    "diffie-hellman-group14-sha256",
+    "diffie-hellman-group16-sha512",
+    "diffie-hellman-group18-sha512",
+    "diffie-hellman-group14-sha1",
+)
 
 
 def build_smartctl_command(drive_devices: Sequence[str]) -> str:
@@ -276,7 +297,7 @@ class SSHPowerStateClient:
         password: str,
         drive_devices: Sequence[str],
         expected_fingerprint: str | None = None,
-        timeout: float = 10.0,
+        timeout: float = POWER_PROBE_TIMEOUT,
         *,
         probe_method: str = DEFAULT_POWER_PROBE_METHOD,
     ) -> None:
@@ -349,6 +370,17 @@ class SSHPowerStateClient:
                     # always delegates host-key trust to the pinned client.
                     known_hosts=asyncssh.import_known_hosts(""),
                     server_host_key_algs="default",
+                    kex_algs=list(FAST_KEX_ALGS),
+                    # Read no local SSH files and use no agent or Kerberos, so the
+                    # connection does no blocking file or network I/O of its own
+                    # and ambient configuration cannot change these settings.
+                    config=None,
+                    agent_path=None,
+                    gss_host=None,
+                    x509_trusted_certs=None,
+                    x509_trusted_cert_paths=[],
+                    connect_timeout=self._timeout,
+                    login_timeout=self._timeout,
                     client_factory=lambda: validator,
                 ),
                 timeout=self._timeout,

@@ -17,6 +17,9 @@ entity = types.ModuleType("homeassistant.helpers.entity")
 storage = types.ModuleType("homeassistant.helpers.storage")
 selector = types.ModuleType("homeassistant.helpers.selector")
 update_coordinator = types.ModuleType("homeassistant.helpers.update_coordinator")
+device_registry = types.ModuleType("homeassistant.helpers.device_registry")
+entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
+exceptions = types.ModuleType("homeassistant.exceptions")
 
 
 class ConfigEntry:
@@ -46,7 +49,19 @@ class UpdateFailed(Exception):
     pass
 
 
+class HomeAssistantError(Exception):
+    pass
+
+
+class ConfigEntryAuthFailed(HomeAssistantError):
+    pass
+
+
 class CoordinatorEntity:
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
+
     def __init__(self, coordinator, context=None):
         self.coordinator = coordinator
 
@@ -102,6 +117,7 @@ class DataUpdateCoordinator:
 
 
 config_entries.ConfigEntry = ConfigEntry
+config_entries.ConfigFlowResult = dict
 config_entries.ConfigFlow = ConfigFlow
 config_entries.OptionsFlow = OptionsFlow
 core.HomeAssistant = HomeAssistant
@@ -113,6 +129,13 @@ sensor.SensorDeviceClass = types.SimpleNamespace(
 )
 binary_sensor.BinarySensorEntity = type("BinarySensorEntity", (), {})
 const.UnitOfTemperature = types.SimpleNamespace(CELSIUS="°C")
+const.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
+const.Platform = types.SimpleNamespace(SENSOR="sensor")
+device_registry.DeviceInfo = lambda **kwargs: kwargs
+device_registry.async_get = lambda hass: None
+entity_platform.AddConfigEntryEntitiesCallback = object
+exceptions.HomeAssistantError = HomeAssistantError
+exceptions.ConfigEntryAuthFailed = ConfigEntryAuthFailed
 const.UnitOfInformation = types.SimpleNamespace(BYTES="B", TERABYTES="TB")
 entity.DeviceInfo = lambda **kwargs: kwargs
 entity.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
@@ -129,6 +152,9 @@ homeassistant.config_entries = config_entries
 homeassistant.const = const
 homeassistant.core = core
 homeassistant.helpers = helpers
+homeassistant.exceptions = exceptions
+helpers.device_registry = device_registry
+helpers.entity_platform = entity_platform
 components.sensor = sensor
 components.binary_sensor = binary_sensor
 helpers.entity = entity
@@ -148,3 +174,6 @@ sys.modules.setdefault("homeassistant.helpers.entity", entity)
 sys.modules.setdefault("homeassistant.helpers.selector", selector)
 sys.modules.setdefault("homeassistant.helpers.storage", storage)
 sys.modules.setdefault("homeassistant.helpers.update_coordinator", update_coordinator)
+sys.modules.setdefault("homeassistant.helpers.device_registry", device_registry)
+sys.modules.setdefault("homeassistant.helpers.entity_platform", entity_platform)
+sys.modules.setdefault("homeassistant.exceptions", exceptions)

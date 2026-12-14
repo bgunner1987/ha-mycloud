@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.mycloud import coordinator as coordinator_module
@@ -216,7 +217,8 @@ async def test_second_403_is_not_retried_again():
     api = FakeAPI([ForbiddenError(403), ForbiddenError(403)])
     coordinator, _ = make_coordinator(api, probe=None)
 
-    with pytest.raises(UpdateFailed):
+    # A second 403 after a fresh login means the credentials are rejected.
+    with pytest.raises(ConfigEntryAuthFailed):
         await coordinator._async_update_data()
 
     assert api.calls.count("enter") == 1
@@ -244,7 +246,7 @@ async def test_sleep_aware_second_403_stops_and_keeps_safe_diagnostics():
     api = FakeAPI([ForbiddenError(403), ForbiddenError(403)])
     coordinator, _ = make_coordinator(api, FakeProbe(ALL_ACTIVE))
 
-    with pytest.raises(UpdateFailed, match="authentication_failed"):
+    with pytest.raises(ConfigEntryAuthFailed, match="authentication_failed"):
         await coordinator._async_update_data()
 
     assert api.calls.count("enter") == 1
@@ -542,7 +544,8 @@ async def test_failed_api_attempt_is_not_repeated_until_next_wake_phase(
     probe = FakeProbe(ALL_ACTIVE)
     coordinator, _ = make_coordinator(api, probe, with_cache=with_cache)
 
-    with pytest.raises(UpdateFailed, match="WD API snapshot failed"):
+    expected = ConfigEntryAuthFailed if login_calls else UpdateFailed
+    with pytest.raises(expected, match="WD API"):
         await coordinator._async_update_data()
     for _ in range(3):
         if with_cache:

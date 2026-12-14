@@ -20,10 +20,26 @@
                 "data_description": {
                     "update_interval": "Legacy polling interval, and the minimum spacing for periodic full API snapshots in sleep-aware mode. Does not control disk power checks.",
                     "power_probe_interval": "Non-waking SSH probe using the selected method. Default and minimum 10 seconds.",
-                    "sleep_aware_enabled": "Requires SSH and the selected probe tool on the NAS. Unknown states block the WD API; confirmed Sleeping states remain visible.",
+                    "sleep_aware_enabled": "Off by default. Requires SSH and the selected probe tool on the NAS. Unknown states block the WD API; confirmed Sleeping states remain visible. After a failed check the next one waits twice as long, up to 15 minutes.",
                     "ssh_password": "Stored by Home Assistant. Use a dedicated credential where possible and restrict access to Home Assistant backups.",
                     "drive_devices": "Comma-separated whole-disk paths, for example /dev/sda,/dev/sdc.",
-                    "power_probe_method": "hdparm preserves the existing default. smartctl (SAT) also recognizes IDLE_A/B/C and requires smartctl 7.2 or newer. Queries CHECK POWER MODE only, without SMART data or device-type autodetection."
+                    "power_probe_method": "hdparm preserves the existing default. smartctl (SAT) also recognizes IDLE_A/B/C and requires smartctl 7.2 or newer. Queries CHECK POWER MODE only, without SMART data or device-type autodetection.",
+                    "Host": "IP address or host name of the NAS, without http:// or https://, for example 192.168.1.10.",
+                    "Username": "Admin user of the NAS web interface. The integration signs in with it to read the system information.",
+                    "Password": "Password of that user. It is checked before the entry is created.",
+                    "Version": "Major firmware version of the NAS: 2 (firmware 2.x, My Cloud OS 3) or 5 (firmware 5.x, My Cloud OS 5)."
+                }
+            },
+            "reauth_confirm": {
+                "title": "Sign in to the My Cloud NAS again",
+                "description": "The NAS at {host} rejected the stored credentials. Enter the current user name and password of its web interface.",
+                "data": {
+                    "Username": "Username",
+                    "Password": "Password"
+                },
+                "data_description": {
+                    "Username": "Admin user of the NAS web interface.",
+                    "Password": "Current password of that user."
                 }
             }
         },
@@ -32,6 +48,11 @@
             "auth": "Username/Password is wrong.",
             "connection": "Unable to connect to the server.",
             "unknown": "Unknown error occurred."
+        },
+        "abort": {
+            "already_configured": "This NAS is already configured.",
+            "reauth_successful": "The new credentials were saved.",
+            "wrong_device": "The NAS at this address is not the NAS of this entry (different serial number)."
         }
     },
     "options": {
@@ -55,7 +76,7 @@
                 "data_description": {
                     "update_interval": "Legacy polling interval, and the minimum spacing for periodic full API snapshots in sleep-aware mode. Does not control disk power checks.",
                     "power_probe_interval": "Non-waking SSH probe using the selected method. Default and minimum 10 seconds.",
-                    "sleep_aware_enabled": "Requires SSH and the selected probe tool on the NAS. Unknown states block the WD API; confirmed Sleeping states remain visible.",
+                    "sleep_aware_enabled": "Off by default. Requires SSH and the selected probe tool on the NAS. Unknown states block the WD API; confirmed Sleeping states remain visible. After a failed check the next one waits twice as long, up to 15 minutes.",
                     "ssh_password": "Stored by Home Assistant. Use a dedicated credential where possible and restrict access to Home Assistant backups.",
                     "drive_devices": "Comma-separated whole-disk paths, for example /dev/sda,/dev/sdc.",
                     "power_probe_method": "hdparm preserves the existing default. smartctl (SAT) also recognizes IDLE_A/B/C and requires smartctl 7.2 or newer. Queries CHECK POWER MODE only, without SMART data or device-type autodetection."

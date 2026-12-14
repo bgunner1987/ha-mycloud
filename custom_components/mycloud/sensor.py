@@ -1,5 +1,8 @@
+"""Sensors of a WD My Cloud NAS, its disks and volumes."""
+
+from __future__ import annotations
+
 import logging
-from datetime import timedelta
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.sensor import (
@@ -7,49 +10,28 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfInformation, UnitOfTemperature
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
-from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from wdnas_client import client as nas_client
+from homeassistant.const import EntityCategory, UnitOfInformation, UnitOfTemperature
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import (
-    CACHE_STORE_KEY,
-    CACHE_STORE_VERSION,
-    CONF_DRIVE_DEVICES,
-    CONF_POWER_PROBE_INTERVAL,
-    CONF_POWER_PROBE_METHOD,
-    CONF_SLEEP_AWARE_ENABLED,
-    CONF_SSH_PASSWORD,
-    CONF_SSH_PORT,
-    CONF_SSH_USERNAME,
-    CONF_UPDATE_INTERVAL,
-    DEFAULT_DRIVE_DEVICES,
-    DEFAULT_POWER_PROBE_INTERVAL,
-    DEFAULT_POWER_PROBE_METHOD,
-    DEFAULT_SSH_PORT,
-    DEFAULT_SSH_USERNAME,
-    DEFAULT_UPDATE_INTERVAL,
-    DOMAIN,
-    HOST,
-    PASSWORD,
-    USERNAME,
-    VERSION,
-)
-from .coordinator import MyCloudDataUpdateCoordinator
-from .power_probe import (
-    POWER_ACTIVE,
-    POWER_STANDBY,
-    SSHPowerStateClient,
-    parse_drive_devices,
-)
+from .const import DOMAIN
+from .coordinator import MyCloudConfigEntry, MyCloudDataUpdateCoordinator
+from .entity import MyCloudEntity
+from .power_probe import POWER_ACTIVE, POWER_STANDBY
 
 _LOGGER = logging.getLogger(__name__)
 
+# All values come from the coordinator; entities never poll on their own.
+PARALLEL_UPDATES = 0
 
-def _entities_from_snapshot(coordinator: MyCloudDataUpdateCoordinator):
+
+def _entities_from_snapshot(
+    hass: HomeAssistant,
+    entry: MyCloudConfigEntry,
+    coordinator: MyCloudDataUpdateCoordinator,
+):
     """Build entities only after device identity is available in a snapshot."""
     device_info_data = coordinator.data["device_info"]
     system_version_data = coordinator.data["system_version"]
@@ -63,6 +45,17 @@ def _entities_from_snapshot(coordinator: MyCloudDataUpdateCoordinator):
         model=device_info_data["description"],
         sw_version=system_version_data["firmware"],
     )
+    # Disks and volumes link to the NAS by its device registry id. Register the
+    # NAS first, so the id exists before the child devices refer to it.
+    nas_device_id = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, serial_number)},
+        name=device_name,
+        manufacturer="Western Digital",
+        model=device_info_data["description"],
+        sw_version=system_version_data["firmware"],
+    ).id
+    _set_unique_id_once(hass, entry, serial_number)
 
     sensors_to_add = [
         MyCloudCPUSensor(coordinator, device, serial_number, device_name),
@@ -97,7 +90,7 @@ def _entities_from_snapshot(coordinator: MyCloudDataUpdateCoordinator):
             model=disk_model,
             sw_version=system_version_data["firmware"],
             hw_version=disk["rev"],
-            via_device=(DOMAIN, serial_number),
+            via_device_id=nas_device_id,
         )
 
         sensors_to_add.extend(
@@ -138,7 +131,7 @@ def _entities_from_snapshot(coordinator: MyCloudDataUpdateCoordinator):
             name=volume_name,
             manufacturer="Western Digital",
             model="Storage Volume",
-            via_device=(DOMAIN, serial_number),
+            via_device_id=nas_device_id,
         )
 
         sensors_to_add.extend(
@@ -161,132 +154,64 @@ def _entities_from_snapshot(coordinator: MyCloudDataUpdateCoordinator):
     return sensors_to_add
 
 
-async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
-    """Set up the WD My Cloud sensor platform."""
-    host = config_entry.data[HOST]
-    username = config_entry.data[USERNAME]
-    password = config_entry.data[PASSWORD]
-    version = config_entry.data[VERSION]
+def _set_unique_id_once(
+    hass: HomeAssistant, entry: MyCloudConfigEntry, serial_number: str
+) -> None:
+    """Give entries created before 1.4.0 the NAS serial number as unique id."""
+    if entry.unique_id is not None or not isinstance(serial_number, str):
+        return
+    if any(
+        other.unique_id == serial_number
+        for other in hass.config_entries.async_entries(DOMAIN)
+        if other.entry_id != entry.entry_id
+    ):
+        return
+    hass.config_entries.async_update_entry(entry, unique_id=serial_number)
 
-    update_interval_seconds = config_entry.options.get(
-        CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL
-    )
-    scan_interval = timedelta(seconds=update_interval_seconds)
-    _LOGGER.debug("Update interval set to %s seconds", update_interval_seconds)
 
-    store = Store(
-        hass,
-        CACHE_STORE_VERSION,
-        f"{CACHE_STORE_KEY}.{config_entry.entry_id}",
-    )
-    cached_envelope = await store.async_load()
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: MyCloudConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Add the entities of one My Cloud entry from the coordinator's data."""
+    coordinator = entry.runtime_data
 
-    sleep_aware_enabled = config_entry.options.get(CONF_SLEEP_AWARE_ENABLED, False)
-    power_client = None
-    if sleep_aware_enabled:
-        drive_devices = parse_drive_devices(
-            config_entry.options.get(CONF_DRIVE_DEVICES, DEFAULT_DRIVE_DEVICES)
-        )
-        cached_fingerprint = (
-            cached_envelope.get("ssh_host_key")
-            if isinstance(cached_envelope, dict)
-            else None
-        )
-        power_client = SSHPowerStateClient(
-            host=host,
-            port=config_entry.options.get(CONF_SSH_PORT, DEFAULT_SSH_PORT),
-            username=config_entry.options.get(
-                CONF_SSH_USERNAME, DEFAULT_SSH_USERNAME
-            ),
-            password=config_entry.options.get(CONF_SSH_PASSWORD, ""),
-            drive_devices=drive_devices,
-            expected_fingerprint=cached_fingerprint,
-            probe_method=config_entry.options.get(
-                CONF_POWER_PROBE_METHOD, DEFAULT_POWER_PROBE_METHOD
-            ),
-        )
+    if coordinator.power_client is not None:
+        # Entry-scoped identity is stable even before the NAS serial is known.
+        async_add_entities([MyCloudProbeDiagnosticSensor(coordinator, entry.entry_id)])
 
-    # Sleep-aware snapshots use a new HTTP client per permitted full poll. Legacy
-    # mode retains the established long-lived client behavior for compatibility.
-    api_client = None if sleep_aware_enabled else nas_client(
-        username, password, host, version
-    )
-    api_client_factory = (
-        (lambda: nas_client(username, password, host, version))
-        if sleep_aware_enabled
-        else None
-    )
-
-    coordinator = MyCloudDataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        api_client=api_client,
-        store=store,
-        update_interval=scan_interval,
-        config_entry=config_entry,
-        cached_envelope=cached_envelope,
-        power_client=power_client,
-        power_probe_interval=timedelta(seconds=config_entry.options.get(
-            CONF_POWER_PROBE_INTERVAL, DEFAULT_POWER_PROBE_INTERVAL
-        )),
-        api_client_factory=api_client_factory,
-        configured_probe_method=config_entry.options.get(
-            CONF_POWER_PROBE_METHOD, DEFAULT_POWER_PROBE_METHOD
-        ),
-    )
-    resources = hass.data[DOMAIN][config_entry.entry_id]
-    resources.update(
-        {"coordinator": coordinator, "async_close": coordinator.async_shutdown}
-    )
-
-    if power_client is None:
-        try:
-            await coordinator.async_config_entry_first_refresh()
-        except Exception:
-            await coordinator.async_shutdown()
-            resources.clear()
-            raise
-        async_add_entities(_entities_from_snapshot(coordinator))
+    if coordinator.data is not None:
+        async_add_entities(_entities_from_snapshot(hass, entry, coordinator))
         return
 
-    # Entry-scoped identity is stable even before the NAS serial is known.
-    async_add_entities([MyCloudProbeDiagnosticSensor(coordinator, config_entry.entry_id)])
-    cached_data = coordinator.cached_setup_data()
-    remove_startup_listener = None
-    if cached_data is not None:
-        coordinator.async_set_updated_data(cached_data)
-    else:
-        # Device identifiers come from the WD snapshot. With no cache, defer
-        # entity construction until the first safely gated API snapshot instead
-        # of delaying platform setup or inventing unstable identifiers.
-        def add_entities_after_first_snapshot():
-            nonlocal remove_startup_listener
-            if coordinator.data is None:
-                return
-            if remove_startup_listener is not None:
-                remove_startup_listener()
-                remove_startup_listener = None
-            resources.pop("remove_startup_listener", None)
-            async_add_entities(_entities_from_snapshot(coordinator))
+    # Sleep-aware mode without a cached snapshot: device identifiers come from
+    # the first WD snapshot, which only happens once the disks are awake. Add
+    # the entities then, instead of delaying setup or inventing identifiers.
+    remove_listener = None
 
-        remove_startup_listener = coordinator.async_add_listener(
-            add_entities_after_first_snapshot
-        )
-        resources["remove_startup_listener"] = remove_startup_listener
+    @callback
+    def add_entities_after_first_snapshot() -> None:
+        nonlocal remove_listener
+        if coordinator.data is None or remove_listener is None:
+            return
+        remove_listener()
+        remove_listener = None
+        async_add_entities(_entities_from_snapshot(hass, entry, coordinator))
 
-    try:
-        coordinator.async_start_power_probe_loop()
-    except Exception:
-        if remove_startup_listener is not None:
-            remove_startup_listener()
-        await coordinator.async_shutdown()
-        resources.clear()
-        raise
+    remove_listener = coordinator.async_add_listener(add_entities_after_first_snapshot)
 
-    if cached_data is not None:
-        async_add_entities(_entities_from_snapshot(coordinator))
+    @callback
+    def remove_pending_listener() -> None:
+        nonlocal remove_listener
+        if remove_listener is not None:
+            remove_listener()
+            remove_listener = None
 
-class MyCloudProbeDiagnosticSensor(CoordinatorEntity, SensorEntity):
+    entry.async_on_unload(remove_pending_listener)
+
+
+class MyCloudProbeDiagnosticSensor(MyCloudEntity, SensorEntity):
     """Always available, including blocked first setup with no NAS snapshot."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -314,8 +239,13 @@ class MyCloudProbeDiagnosticSensor(CoordinatorEntity, SensorEntity):
         }
 
 
-class MyCloudCachedEntity(CoordinatorEntity):
+class MyCloudCachedEntity(MyCloudEntity):
     """Expose cache freshness without changing entity identity or value."""
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the NAS cannot be read; sleeping disks are fine."""
+        return super().available and self.coordinator.nas_data_current
 
     @property
     def extra_state_attributes(self):
@@ -333,7 +263,7 @@ class MyCloudSensorBase(MyCloudCachedEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_{key}"
-        self._attr_name = f"{device_name} {name}"
+        self._attr_name = name
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
         self._attr_state_class = SensorStateClass.MEASUREMENT
@@ -354,7 +284,7 @@ class MyCloudCPUSensor(MyCloudSensorBase):
         self._attr_icon = "mdi:cpu-64-bit"
 
     @property
-    def state(self):
+    def native_value(self):
         return self.coordinator.data["system_status"]["cpu"]
 
 class MyCloudMemorySensor(MyCloudSensorBase):
@@ -371,7 +301,7 @@ class MyCloudMemorySensor(MyCloudSensorBase):
         self._attr_icon = "mdi:memory"
 
     @property
-    def state(self):
+    def native_value(self):
         mem_data = self.coordinator.data["system_status"]["memory"]
         total = mem_data["total"]
         used = total - mem_data["unused"]
@@ -392,7 +322,7 @@ class MyCloudTotalStorageSensor(MyCloudCachedEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_total_storage"
-        self._attr_name = f"{device_name} Total Storage"
+        self._attr_name = "Total Storage"
 
     @property
     def native_value(self):
@@ -411,7 +341,7 @@ class MyCloudUsedStorageSensor(MyCloudCachedEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_used_storage"
-        self._attr_name = f"{device_name} Used Storage"
+        self._attr_name = "Used Storage"
 
     @property
     def native_value(self):
@@ -430,7 +360,7 @@ class MyCloudUnusedStorageSensor(MyCloudCachedEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_unused_storage"
-        self._attr_name = f"{device_name} Unused Storage"
+        self._attr_name = "Unused Storage"
 
     @property
     def native_value(self):
@@ -449,7 +379,7 @@ class MyCloudDiskTempSensor(MyCloudCachedEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_disk_temp"
-        self._attr_name = f"{disk_name} Temperature"
+        self._attr_name = "Temperature"
         self._disk_name = disk['name']
 
     @property
@@ -475,7 +405,7 @@ class MyCloudDiskSizeSensor(MyCloudCachedEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_disk_size"
-        self._attr_name = f"{disk_name} Size"
+        self._attr_name = "Size"
         self._disk_name = disk['name']
 
     @property
@@ -492,7 +422,7 @@ class MyCloudDiskHealthySensor(MyCloudCachedEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_disk_healthy"
-        self._attr_name = f"{disk_name} Healthy"
+        self._attr_name = "Healthy"
         self._disk_name = disk['name']
 
     @property
@@ -517,7 +447,7 @@ class MyCloudDiskSleepSensor(MyCloudCachedEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_disk_sleep"
-        self._attr_name = f"{disk_name} Sleeping"
+        self._attr_name = "Sleeping"
         self._disk_name = disk['name']
         self._drive_device = drive_device
 
@@ -557,7 +487,7 @@ class MyCloudDiskFailedSensor(MyCloudCachedEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_disk_failed"
-        self._attr_name = f"{disk_name} Failed"
+        self._attr_name = "Failed"
         self._disk_name = disk['name']
 
     @property
@@ -574,7 +504,7 @@ class MyCloudDiskOverTempSensor(MyCloudCachedEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{serial_number}_disk_over_temp"
-        self._attr_name = f"{disk_name} Over Temperature"
+        self._attr_name = "Over Temperature"
         self._disk_name = disk['name']
 
     @property
@@ -599,7 +529,7 @@ class MyCloudVolumeSizeSensor(MyCloudCachedEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{volume['id']}_volume_size"
-        self._attr_name = f"{volume_name} Size"
+        self._attr_name = "Size"
         self._volume_id = volume['id']
 
     @property
@@ -620,7 +550,7 @@ class MyCloudVolumeMountedSensor(MyCloudCachedEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{volume_name}_volume_mounted"
-        self._attr_name = f"{volume_name} Mounted"
+        self._attr_name = "Mounted"
         self._volume_name = volume['name']
 
     @property
@@ -638,7 +568,7 @@ class MyCloudVolumeUnlockedSensor(MyCloudCachedEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{volume_name}_volume_unlocked"
-        self._attr_name = f"{volume_name} Unlocked"
+        self._attr_name = "Unlocked"
         self._volume_name = volume['name']
 
     @property
@@ -656,7 +586,7 @@ class MyCloudVolumeEncryptedSensor(MyCloudCachedEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = device_info
         self._attr_unique_id = f"{volume_name}_volume_encrypted"
-        self._attr_name = f"{volume_name} Encrypted"
+        self._attr_name = "Encrypted"
         self._volume_name = volume['name']
 
     @property

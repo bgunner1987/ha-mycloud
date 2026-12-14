@@ -20,10 +20,26 @@
                 "data_description": {
                     "update_interval": "Bisheriges Abfrageintervall und Mindestabstand regelmäßiger vollständiger API-Snapshots im schlafbewussten Modus. Steuert nicht die Prüfung des Plattenzustands.",
                     "power_probe_interval": "Nicht weckende SSH-Prüfung mit der gewählten Methode. Standard und Minimum 10 Sekunden.",
-                    "sleep_aware_enabled": "Benötigt SSH und das gewählte Prüfprogramm auf dem NAS. Unbekannte Zustände sperren die WD-API; bestätigte Sleeping-Zustände bleiben sichtbar.",
+                    "sleep_aware_enabled": "Standardmäßig aus. Erfordert SSH und das gewählte Prüfwerkzeug auf der NAS. Unbekannte Zustände blockieren die WD-API; bestätigte Schlafzustände bleiben sichtbar. Nach einer fehlgeschlagenen Prüfung wartet die nächste doppelt so lange, höchstens 15 Minuten.",
                     "ssh_password": "Wird von Home Assistant gespeichert. Möglichst eigene Zugangsdaten verwenden und den Zugriff auf Home-Assistant-Sicherungen beschränken.",
                     "drive_devices": "Kommagetrennte Pfade ganzer Festplatten, zum Beispiel /dev/sda,/dev/sdc.",
-                    "power_probe_method": "hdparm bleibt der bisherige Standard. smartctl (SAT) erkennt zusätzlich IDLE_A/B/C; benötigt smartctl 7.2 oder neuer. Es wird nur CHECK POWER MODE abgefragt, ohne SMART-Daten oder Gerätetyperkennung."
+                    "power_probe_method": "hdparm bleibt der bisherige Standard. smartctl (SAT) erkennt zusätzlich IDLE_A/B/C; benötigt smartctl 7.2 oder neuer. Es wird nur CHECK POWER MODE abgefragt, ohne SMART-Daten oder Gerätetyperkennung.",
+                    "Host": "IP-Adresse oder Hostname der NAS, ohne http:// oder https://, zum Beispiel 192.168.1.10.",
+                    "Username": "Admin-Benutzer der NAS-Weboberfläche. Mit ihm liest die Integration die Systeminformationen.",
+                    "Password": "Passwort dieses Benutzers. Es wird geprüft, bevor der Eintrag angelegt wird.",
+                    "Version": "Hauptversion der NAS-Firmware: 2 (Firmware 2.x, My Cloud OS 3) oder 5 (Firmware 5.x, My Cloud OS 5)."
+                }
+            },
+            "reauth_confirm": {
+                "title": "Erneut bei der My Cloud NAS anmelden",
+                "description": "Die NAS unter {host} hat die gespeicherten Zugangsdaten abgelehnt. Gib den aktuellen Benutzernamen und das Passwort der Weboberfläche ein.",
+                "data": {
+                    "Username": "Benutzername",
+                    "Password": "Passwort"
+                },
+                "data_description": {
+                    "Username": "Admin-Benutzer der NAS-Weboberfläche.",
+                    "Password": "Aktuelles Passwort dieses Benutzers."
                 }
             }
         },
@@ -32,6 +48,11 @@
             "auth": "Benutzername oder Passwort ist falsch.",
             "connection": "Verbindung zum Server nicht möglich.",
             "unknown": "Ein unbekannter Fehler ist aufgetreten."
+        },
+        "abort": {
+            "already_configured": "Diese NAS ist bereits eingerichtet.",
+            "reauth_successful": "Die neuen Zugangsdaten wurden gespeichert.",
+            "wrong_device": "Unter dieser Adresse antwortet eine andere NAS als die dieses Eintrags (andere Seriennummer)."
         }
     },
     "options": {
@@ -55,7 +76,7 @@
                 "data_description": {
                     "update_interval": "Bisheriges Abfrageintervall und Mindestabstand regelmäßiger vollständiger API-Snapshots im schlafbewussten Modus. Steuert nicht die Prüfung des Plattenzustands.",
                     "power_probe_interval": "Nicht weckende SSH-Prüfung mit der gewählten Methode. Standard und Minimum 10 Sekunden.",
-                    "sleep_aware_enabled": "Benötigt SSH und das gewählte Prüfprogramm auf dem NAS. Unbekannte Zustände sperren die WD-API; bestätigte Sleeping-Zustände bleiben sichtbar.",
+                    "sleep_aware_enabled": "Standardmäßig aus. Erfordert SSH und das gewählte Prüfwerkzeug auf der NAS. Unbekannte Zustände blockieren die WD-API; bestätigte Schlafzustände bleiben sichtbar. Nach einer fehlgeschlagenen Prüfung wartet die nächste doppelt so lange, höchstens 15 Minuten.",
                     "ssh_password": "Wird von Home Assistant gespeichert. Möglichst eigene Zugangsdaten verwenden und den Zugriff auf Home-Assistant-Sicherungen beschränken.",
                     "drive_devices": "Kommagetrennte Pfade ganzer Festplatten, zum Beispiel /dev/sda,/dev/sdc.",
                     "power_probe_method": "hdparm bleibt der bisherige Standard. smartctl (SAT) erkennt zusätzlich IDLE_A/B/C; benötigt smartctl 7.2 oder neuer. Es wird nur CHECK POWER MODE abgefragt, ohne SMART-Daten oder Gerätetyperkennung."

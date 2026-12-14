@@ -18,6 +18,7 @@ from custom_components.mycloud.sensor import (
 def make_coordinator(power_state):
     return SimpleNamespace(
         last_update_success=True,
+        nas_data_current=True,
         power_probe_diagnostics={},
         runtime_diagnostics={},
         api_diagnostics={

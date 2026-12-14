@@ -1,11 +1,19 @@
 """Safe diagnostics, available without a successful WD API snapshot."""
 
-from .const import DOMAIN
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.core import HomeAssistant
+
+from .coordinator import MyCloudConfigEntry
 
 
-async def async_get_config_entry_diagnostics(hass, entry):
+async def async_get_config_entry_diagnostics(
+    hass: HomeAssistant, entry: MyCloudConfigEntry
+) -> dict[str, Any]:
     """Export only runtime allowlists; never entry data/options or NAS output."""
-    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    coordinator = entry.runtime_data
     return {
         **coordinator.runtime_diagnostics,
         **coordinator.power_probe_diagnostics,

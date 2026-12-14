@@ -1,110 +1,21 @@
-"""Runtime diagnostics and options-to-reloaded-client regressions."""
+"""Runtime diagnostics of the coordinator (setup and reload are in tests_ha)."""
 
 import asyncio
 import json
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from test_coordinator import FakeAPI, FakeProbe, make_coordinator
-from test_sensor_setup import make_snapshot, setup_platform
 
-from custom_components.mycloud import async_reload_entry, async_setup_entry
-from custom_components.mycloud.config_flow import MyCloudOptionsFlowHandler
 from custom_components.mycloud.const import (
-    CONF_DRIVE_DEVICES,
-    CONF_POWER_PROBE_METHOD,
-    CONF_SLEEP_AWARE_ENABLED,
     INTEGRATION_VERSION,
-    PROBE_METHOD_HDPARM,
-    PROBE_METHOD_SMARTCTL_SAT,
 )
-from custom_components.mycloud.diagnostics import async_get_config_entry_diagnostics
-from custom_components.mycloud.power_probe import POWER_ACTIVE, POWER_UNKNOWN
-from custom_components.mycloud.sensor import MyCloudProbeDiagnosticSensor
+from custom_components.mycloud.power_probe import POWER_ACTIVE
 
 
 def test_running_version_matches_manifest():
     manifest = Path(__file__).parents[1] / "custom_components/mycloud/manifest.json"
-    assert json.loads(manifest.read_text())["version"] == INTEGRATION_VERSION == "1.3.12"
-
-
-@pytest.mark.asyncio
-async def test_diagnostics_available_without_cache_and_do_not_export_options(monkeypatch):
-    async def unknown(_client):
-        return {"/dev/sda": POWER_UNKNOWN, "/dev/sdb": POWER_UNKNOWN}
-
-    entities, coordinator, api = await setup_platform(
-        monkeypatch, make_snapshot(["sda", "sdb"]),
-        {CONF_SLEEP_AWARE_ENABLED: True, CONF_DRIVE_DEVICES: "/dev/sda,/dev/sdb",
-         CONF_POWER_PROBE_METHOD: PROBE_METHOD_SMARTCTL_SAT},
-        cached=False, power_check=unknown, settle=False,
-    )
-    coordinator._probe_retry_delays = ()
-    try:
-        for _ in range(20):
-            if coordinator.last_power_check:
-                break
-            await asyncio.sleep(0)
-        diagnostic = next(e for e in entities if isinstance(e, MyCloudProbeDiagnosticSensor))
-        assert diagnostic.available
-        safe = diagnostic.extra_state_attributes
-        assert safe["integration_version"] == INTEGRATION_VERSION
-        assert safe["configured_power_probe_method"] == PROBE_METHOD_SMARTCTL_SAT
-        assert safe["effective_power_probe_method"] == PROBE_METHOD_SMARTCTL_SAT
-        assert safe["checked_devices"] == ["/dev/sda", "/dev/sdb"]
-        assert safe["has_api_cache"] is False
-        assert safe["probe_loop_running"] is True
-        assert safe["api_block_reason"] == "unknown"
-        assert diagnostic.native_value == "unknown"
-        entry = SimpleNamespace(entry_id="test-entry", data={"Password": "private-marker"}, options={"ssh_password": "private-marker"})
-        downloaded = await async_get_config_entry_diagnostics(coordinator.hass, entry)
-        assert downloaded == safe
-        assert "private-marker" not in json.dumps(downloaded)
-        assert "unused-test-value" not in json.dumps(downloaded)
-        for key in make_snapshot([]):
-            getattr(api, key).assert_not_awaited()
-    finally:
-        await coordinator.async_shutdown()
-
-
-@pytest.mark.asyncio
-async def test_option_switch_persists_then_reload_uses_new_client(monkeypatch):
-    listeners = []
-    entry = SimpleNamespace(
-        entry_id="test-entry",
-        options={CONF_SLEEP_AWARE_ENABLED: True, CONF_DRIVE_DEVICES: "/dev/sda,/dev/sdc",
-                 CONF_POWER_PROBE_METHOD: PROBE_METHOD_HDPARM},
-        add_update_listener=lambda callback: listeners.append(callback),
-        async_on_unload=lambda _remove: None,
-    )
-    hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(
-        async_forward_entry_setups=AsyncMock(), async_reload=AsyncMock(),
-    ))
-    await async_setup_entry(hass, entry)
-    assert listeners == [async_reload_entry]
-    flow = MyCloudOptionsFlowHandler()
-    flow.config_entry = entry
-    form = await flow.async_step_init()
-    saved = await flow.async_step_init(form["data_schema"]({
-        CONF_POWER_PROBE_METHOD: PROBE_METHOD_SMARTCTL_SAT,
-        CONF_DRIVE_DEVICES: " /dev/sda, /dev/sdb ",
-        CONF_SLEEP_AWARE_ENABLED: True,
-    }))
-    # HA commits the returned OptionsFlow entry, then invokes the registered
-    # listener. Exercise that boundary explicitly, without a fake parser/client.
-    entry.options = saved["data"]
-    await listeners[0](hass, entry)
-    hass.config_entries.async_reload.assert_awaited_once_with("test-entry")
-    entities, coordinator, _ = await setup_platform(monkeypatch, make_snapshot(["sda", "sdb"]), entry.options)
-    try:
-        assert coordinator.power_client.probe_method == PROBE_METHOD_SMARTCTL_SAT
-        assert coordinator.drive_devices == ("/dev/sda", "/dev/sdb")
-        assert coordinator.runtime_diagnostics["configured_power_probe_method"] == PROBE_METHOD_SMARTCTL_SAT
-        assert any(isinstance(e, MyCloudProbeDiagnosticSensor) for e in entities)
-    finally:
-        await coordinator.async_shutdown()
+    assert json.loads(manifest.read_text())["version"] == INTEGRATION_VERSION == "1.4.0"
 
 
 @pytest.mark.asyncio

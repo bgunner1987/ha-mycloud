@@ -8,10 +8,12 @@ from types import SimpleNamespace
 
 import asyncssh
 import asyncssh.connection as ssh_connection
+import asyncssh.kex
 import pytest
 
 from custom_components.mycloud.const import PROBE_METHOD_SMARTCTL_SAT
 from custom_components.mycloud.power_probe import (
+    FAST_KEX_ALGS,
     POWER_ACTIVE,
     POWER_STANDBY,
     POWER_UNKNOWN,
@@ -723,19 +725,14 @@ async def test_real_asyncssh_authentication_failure_is_classified():
 
 
 @pytest.mark.asyncio
-async def test_real_asyncssh_algorithm_negotiation_failure_is_classified(monkeypatch):
+async def test_real_asyncssh_algorithm_negotiation_failure_is_classified():
+    # A server that only offers Diffie-Hellman group exchange: the probe never
+    # negotiates it, because validating the server's prime blocks the event loop.
     server = await asyncssh.listen(
         "127.0.0.1", 0, server_factory=LocalSSHServer,
         server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
-        kex_algs=["curve25519-sha256"],
+        kex_algs=["diffie-hellman-group-exchange-sha256"],
     )
-    connect = asyncssh.connect
-
-    def incompatible_connect(*args, **kwargs):
-        # Two modern, deliberately disjoint test sets. Production is unchanged.
-        return connect(*args, **kwargs, kex_algs=["ecdh-sha2-nistp256"])
-
-    monkeypatch.setattr(asyncssh, "connect", incompatible_connect)
     client = SSHPowerStateClient(
         "127.0.0.1", server.get_port(), "test", "unused-test-value", ("/dev/sda",), timeout=3,
     )
@@ -750,6 +747,82 @@ async def test_real_asyncssh_algorithm_negotiation_failure_is_classified(monkeyp
         await client.async_close()
         server.close()
         await server.wait_closed()
+
+
+def test_probe_never_offers_group_exchange_key_exchange():
+    assert FAST_KEX_ALGS
+    assert not [alg for alg in FAST_KEX_ALGS if "group-exchange" in alg or "gex" in alg]
+    supported = {alg.decode() for alg in asyncssh.kex.get_kex_algs()}
+    assert set(FAST_KEX_ALGS) <= supported
+
+
+@pytest.mark.asyncio
+async def test_probe_connects_without_ambient_ssh_files_or_agent(monkeypatch):
+    captured = {}
+    connect = asyncssh.connect
+
+    def recording_connect(*args, **kwargs):
+        captured.update(kwargs)
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(asyncssh, "connect", recording_connect)
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    server = await start_local_server(key, [])
+    client = SSHPowerStateClient(
+        "127.0.0.1", server.get_port(), "test", "unused-test-value", ("/dev/sda",),
+    )
+    try:
+        await client.async_check()
+    finally:
+        await client.async_close()
+        server.close()
+        await server.wait_closed()
+    assert captured["kex_algs"] == list(FAST_KEX_ALGS)
+    assert captured["config"] is None
+    assert captured["agent_path"] is None
+    assert captured["gss_host"] is None
+    assert captured["connect_timeout"] == captured["login_timeout"] == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_kex",
+    [
+        # OpenSSH 5.x without elliptic curves: falls back to the fixed group14.
+        [
+            "diffie-hellman-group-exchange-sha256",
+            "diffie-hellman-group-exchange-sha1",
+            "diffie-hellman-group14-sha1",
+            "diffie-hellman-group1-sha1",
+        ],
+        # A NAS that prefers group exchange but also supports elliptic curves.
+        ["diffie-hellman-group-exchange-sha256", "ecdh-sha2-nistp256"],
+    ],
+)
+async def test_real_asyncssh_old_nas_negotiates_a_fast_key_exchange(server_kex):
+    key = asyncssh.generate_private_key("ssh-rsa")
+    commands = []
+
+    def handle_process(process):
+        commands.append(process.command)
+        process.stdout.write(hdparm_output({"/dev/sda": POWER_STANDBY}) + "\n")
+        process.exit(0)
+
+    server = await asyncssh.listen(
+        "127.0.0.1", 0, server_factory=LocalSSHServer,
+        server_host_keys=[key], process_factory=handle_process,
+        kex_algs=server_kex,
+    )
+    client = SSHPowerStateClient(
+        "127.0.0.1", server.get_port(), "test", "unused-test-value", ("/dev/sda",),
+    )
+    try:
+        assert await client.async_check() == {"/dev/sda": POWER_STANDBY}
+    finally:
+        await client.async_close()
+        server.close()
+        await server.wait_closed()
+    assert commands == ["/usr/bin/hdparm -C /dev/sda"]
 
 
 @pytest.mark.asyncio
@@ -826,3 +899,156 @@ async def test_authentication_and_host_key_failures_are_not_retried(monkeypatch)
         with pytest.raises(PowerProbeError):
             await client.async_check()
         assert attempts == 1
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "__MYCLOUD_STATUS__ 0",
+        "__MYCLOUD_DISK__ /dev/sda\nDevice is in IDLE_A mode\n__MYCLOUD_STATUS__ x",
+        "__MYCLOUD_DISK__ /dev/sda\nDevice is in IDLE_A mode\n__MYCLOUD_STATUS__ 300",
+        "",
+        smartctl_output({
+            "/dev/sda": ("__MYCLOUD_ERROR__ device_missing\nDevice is in IDLE_A mode", 0),
+        }),
+        smartctl_output({
+            "/dev/sda": ("Device is in a low-power mode, state unknown", 3),
+        }),
+    ],
+)
+def test_parse_smartctl_rejects_malformed_frames_and_statuses(output):
+    with pytest.raises(ValueError):
+        parse_smartctl_states(output, ("/dev/sda",))
+
+
+def test_parse_hdparm_rejects_state_without_device_header():
+    with pytest.raises(ValueError):
+        parse_hdparm_states(" drive state is:  standby", ("/dev/sda",))
+
+
+@pytest.mark.parametrize("value", ["", "/dev/sda,,/dev/sdc", "/dev/sda,/dev/sda"])
+def test_drive_devices_reject_empty_and_duplicate_entries(value):
+    with pytest.raises(ValueError):
+        parse_drive_devices(value)
+
+
+@pytest.mark.asyncio
+async def test_unexpected_command_error_is_a_safe_command_failure(monkeypatch):
+    connection = FakeConnection([])
+
+    async def run(*args, **kwargs):
+        raise RuntimeError("secret server text")
+
+    connection.run = run
+    use_connections(monkeypatch, connection)
+    client = SSHPowerStateClient("nas", 22, "test", "unused-test-value", ("/dev/sda",))
+
+    with pytest.raises(PowerProbeError) as error:
+        await client.async_check()
+
+    failure = describe_probe_error(error.value)
+    assert failure.error_type == "command_failed"
+    assert failure.stage == "command"
+    assert "secret" not in failure.summary
+    assert connection.closed
+
+
+@pytest.mark.asyncio
+async def test_hanging_process_cleanup_is_bounded(monkeypatch):
+    never_closed = asyncio.Event()
+    connection = FakeConnection([hdparm_output({"/dev/sda": POWER_ACTIVE})])
+    original_create = connection.create_process
+
+    async def create_process(command):
+        process = await original_create(command)
+
+        async def wait_closed():
+            await never_closed.wait()
+
+        process.wait_closed = wait_closed
+        return process
+
+    connection.create_process = create_process
+    use_connections(monkeypatch, connection)
+    client = SSHPowerStateClient(
+        "nas", 22, "test", "unused-test-value", ("/dev/sda",), timeout=0.01
+    )
+
+    with pytest.raises(PowerProbeError) as error:
+        await client.async_check()
+
+    failure = describe_probe_error(error.value)
+    assert (failure.error_type, failure.stage) == ("timeout", "cleanup")
+    assert connection.closed
+    assert client._process is None
+    assert client._connection is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["process_close", "connection_wait", "connection_close"])
+async def test_failing_cleanup_is_reported_without_raw_details(monkeypatch, target):
+    connection = FakeConnection([hdparm_output({"/dev/sda": POWER_ACTIVE})])
+    original_create = connection.create_process
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("secret cleanup text")
+
+    async def fail_async(*args, **kwargs):
+        fail()
+
+    async def create_process(command):
+        process = await original_create(command)
+        if target == "process_close":
+            process.close = fail
+        return process
+
+    connection.create_process = create_process
+    if target == "connection_wait":
+        connection.wait_closed = fail_async
+    if target == "connection_close":
+        connection.close = fail
+    use_connections(monkeypatch, connection)
+    client = SSHPowerStateClient("nas", 22, "test", "unused-test-value", ("/dev/sda",))
+
+    with pytest.raises(PowerProbeError) as error:
+        await client.async_check()
+
+    failure = describe_probe_error(error.value)
+    assert (failure.error_type, failure.stage) == ("connection_failed", "cleanup")
+    assert "secret" not in failure.summary
+    assert client._connection is None
+
+
+@pytest.mark.asyncio
+async def test_process_without_signal_support_is_still_closed(monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    connection = FakeConnection([])
+
+    async def run(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    connection.run = run
+    original_create = connection.create_process
+
+    async def create_process(command):
+        process = await original_create(command)
+
+        def terminate():
+            raise OSError("signals not supported")
+
+        process.terminate = terminate
+        return process
+
+    connection.create_process = create_process
+    use_connections(monkeypatch, connection)
+    client = SSHPowerStateClient("nas", 22, "test", "unused-test-value", ("/dev/sda",))
+    task = asyncio.create_task(client.async_check())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert connection.processes[0].closed
+    assert connection.closed

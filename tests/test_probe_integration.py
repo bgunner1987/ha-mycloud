@@ -80,7 +80,7 @@ def warnings(caplog):
     (TimeoutError(SECRET), "timeout"),
     (PowerProbeError(SECRET, error_type="parse_failed"), "parse_failed"),
 ])
-async def test_error_diagnostics_on_available_system_sensors(cause, expected, caplog):
+async def test_error_diagnostics_on_unavailable_system_sensors(cause, expected, caplog):
     api = FakeAPI()
     probe = ErrorProbe(cause)
     coordinator, store = make_coordinator(api, probe)
@@ -90,7 +90,7 @@ async def test_error_diagnostics_on_available_system_sensors(cause, expected, ca
     for failure_count in range(1, 4):
         coordinator.data = await coordinator._async_update_data()
         for entity in (cpu, memory):
-            assert entity.available
+            assert not entity.available
             attrs = entity.extra_state_attributes
             assert attrs["power_probe_status"] == "error"
             assert attrs["power_probe_error_type"] == expected
@@ -114,8 +114,8 @@ async def test_error_diagnostics_on_available_system_sensors(cause, expected, ca
             assert attrs["last_successful_update"] == "2026-09-03T08:00:00+00:00"
             assert SECRET not in json.dumps(attrs)
         assert not sleeping.available
-        assert cpu.state == 7
-        assert memory.state == 40
+        assert cpu.native_value == 7
+        assert memory.native_value == 40
     assert api.calls == []
     assert store.saved == []
     assert len(warnings(caplog)) == 1
@@ -152,7 +152,7 @@ async def test_repeated_timeout_keeps_confirmed_state_but_api_gate_stays_closed(
     assert coordinator.consecutive_probe_failures == 1
     assert coordinator.consecutive_command_timeouts == 1
     assert coordinator.last_successful_power_check == first_success
-    assert sleeping.available
+    assert not sleeping.available
     assert sleeping.is_on is False
     assert api.calls == api_calls_after_success
 
@@ -160,7 +160,7 @@ async def test_repeated_timeout_keeps_confirmed_state_but_api_gate_stays_closed(
         coordinator.data = await coordinator._async_update_data()
     assert coordinator.consecutive_probe_failures == 2
     assert coordinator.consecutive_command_timeouts == 2
-    assert sleeping.available
+    assert not sleeping.available
     assert sleeping.is_on is False
     assert coordinator.power_probe_diagnostics["api_block_reason"] == "probe_error"
     assert api.calls == api_calls_after_success
@@ -213,7 +213,7 @@ async def test_security_failure_keeps_display_state_but_is_diagnosed_and_blocked
 
     assert coordinator.consecutive_probe_failures == 1
     assert coordinator.power_probe_error_type == "host_key_mismatch"
-    assert sleeping.available
+    assert not sleeping.available
     assert sleeping.is_on is False
     assert coordinator.api_poll_allowed is False
     assert coordinator.api_block_reason == "probe_error"
@@ -420,7 +420,7 @@ async def test_probe_error_after_restart_keeps_api_cache_but_no_power_state():
 
     coordinator.data = await coordinator._async_update_data()
 
-    assert cpu.available and cpu.state == 7
+    assert not cpu.available and cpu.native_value == 7
     assert not sleeping.available
     assert sleeping.is_on is None
     assert coordinator.visible_power_states == {}

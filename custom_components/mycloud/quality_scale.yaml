@@ -1,0 +1,79 @@
+# Integration Quality Scale status of this custom integration.
+# Rules: https://developers.home-assistant.io/docs/core/integration-quality-scale/rules
+# Only the Bronze and Silver tiers have been assessed; Gold and Platinum are open.
+rules:
+  # Bronze
+  action-setup:
+    status: exempt
+    comment: The integration registers no actions.
+  appropriate-polling:
+    status: done
+    comment: >-
+      The WD API is polled every 10 minutes by default (minimum 30 seconds).
+      The optional SSH power probe runs every 10 seconds and pauses for up to
+      15 minutes after failures.
+  brands:
+    status: done
+    comment: Icon and logo ship in the brand/ folder of the integration.
+  common-modules:
+    status: done
+    comment: Coordinator in coordinator.py, base entity in entity.py.
+  config-flow-test-coverage: done
+  config-flow:
+    status: done
+    comment: User, reauth and options steps with data_description for the fields.
+  dependency-transparency:
+    status: done
+    comment: The requirements asyncssh and wdnas-client are published on PyPI.
+  docs-actions:
+    status: exempt
+    comment: The integration registers no actions.
+  docs-high-level-description: done
+  docs-installation-instructions: done
+  docs-removal-instructions: done
+  entity-event-setup:
+    status: done
+    comment: >-
+      Entities subscribe to nothing themselves. The listener that adds entities
+      after the first snapshot is removed through entry.async_on_unload.
+  entity-unique-id: done
+  has-entity-name: done
+  runtime-data: done
+  test-before-configure:
+    status: done
+    comment: The user step logs in and reads the serial number before creating the entry.
+  test-before-setup:
+    status: done
+    comment: >-
+      Normal mode runs async_config_entry_first_refresh, so a rejected login
+      starts reauth and an unreachable NAS raises ConfigEntryNotReady.
+      Sleep-aware mode deliberately does no I/O during setup so that sleeping
+      disks are not woken; it shows the stored snapshot until the first probe.
+  unique-config-entry:
+    status: done
+    comment: The NAS serial number is the unique id; a second entry for it is aborted.
+
+  # Silver
+  action-exceptions:
+    status: exempt
+    comment: The integration registers no actions.
+  config-entry-unloading: done
+  docs-configuration-parameters: done
+  docs-installation-parameters: done
+  entity-unavailable:
+    status: done
+    comment: >-
+      Entities become unavailable when the WD API or the SSH probe fails.
+      Values kept while the disks sleep stay available, marked data_stale.
+      The diagnostic power-probe sensor always stays available.
+  integration-owner: done
+  log-when-unavailable:
+    status: done
+    comment: >-
+      An outage is logged once and the recovery once, for the WD API and for
+      the SSH probe.
+  parallel-updates: done
+  reauthentication-flow: done
+  test-coverage:
+    status: done
+    comment: The tests in tests/ and tests_ha/ cover more than 95 percent of the integration.
