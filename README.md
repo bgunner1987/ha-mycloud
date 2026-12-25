@@ -170,6 +170,17 @@ The same attributes expose the complete-snapshot lifecycle:
 
 The first API failure and each changed safe cause produces one warning. Identical consecutive causes are deduplicated. Raw response bodies, passwords, tokens, cookies, headers, and original exception messages are neither placed in attributes nor passed to log handlers.
 
+### Disks rarely sleep
+
+WD My Cloud devices put their disks to sleep after about 10 minutes without disk access. `tools/nas_sleep_check.sh` shows what interrupts these quiet periods: this integration, another device on the network, or a service on the NAS itself. Log in to the NAS over SSH and run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bgunner1987/ha-mycloud/main/tools/nas_sleep_check.sh -o /tmp/check.sh
+sh /tmp/check.sh 60
+```
+
+The number is the observation time in minutes; Ctrl+C ends it early and still prints the report (in German). The script only reads, changes no setting and keeps its notes in RAM. The report contains no passwords, file names or public IP addresses, but it does list local IP addresses, running programs and scheduled jobs.
+
 > [!WARNING]
 > SSH credentials grant powerful access, especially when using `root`. Home Assistant stores the configured password, and backups may contain it. Use a dedicated/restricted SSH account where the NAS supports one, protect Home Assistant and its backups, and never reuse this password elsewhere.
 
