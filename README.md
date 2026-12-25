@@ -179,7 +179,16 @@ curl -fsSL https://raw.githubusercontent.com/bgunner1987/ha-mycloud/main/tools/n
 sh /tmp/check.sh 60
 ```
 
-The number is the observation time in minutes; Ctrl+C ends it early and still prints the report (in German). The script only reads, changes no setting and keeps its notes in RAM. The report contains no passwords, file names or public IP addresses, but it does list local IP addresses, running programs and scheduled jobs.
+The number is the observation time in minutes; Ctrl+C ends it early and still prints the report (in German). For every quiet period of a minute or more that ended, the report names the programs that were active, whether a sleeping disk was woken, and whether the disk was needed for swap space.
+
+To measure a whole night without keeping the window open, add `hintergrund` (background) and read the report the next day:
+
+```sh
+sh /tmp/check.sh 480 hintergrund
+cat /tmp/mycloud_sleep_report.txt
+```
+
+The script only reads, changes no setting and keeps its notes in RAM. The report contains no passwords, file names or public IP addresses, but it does list local IP addresses, running programs and scheduled jobs.
 
 > [!WARNING]
 > SSH credentials grant powerful access, especially when using `root`. Home Assistant stores the configured password, and backups may contain it. Use a dedicated/restricted SSH account where the NAS supports one, protect Home Assistant and its backups, and never reuse this password elsewhere.
