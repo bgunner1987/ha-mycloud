@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import time
@@ -115,3 +116,31 @@ def test_refuses_to_keep_notes_on_the_disks(nas):
     assert result.returncode == 1
     assert "Abbruch" in result.stdout
     assert list((root / "disk").iterdir()) == []
+
+
+def test_stops_at_once_when_the_measurement_does_not_work(nas):
+    root, env = nas
+    awk = root / "bin" / "awk"
+    awk.write_text(
+        "#!/bin/sh\ncase \"$*\" in *own_port*) echo 'awk: broken' >&2; exit 1;; esac\n"
+        "PATH=/usr/bin:/bin exec awk \"$@\"\n"
+    )
+    awk.chmod(0o755)
+    result = subprocess.run(
+        ["sh", str(SCRIPT), "60"], env=env, capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert result.returncode == 1
+    assert "funktioniert auf dieser NAS nicht" in result.stdout
+    assert "awk: broken" in result.stdout
+    assert list((root / "ram").iterdir()) == []
+
+
+def test_awk_code_avoids_what_busybox_1_30_takes_for_a_function_call():
+    """My Cloud OS 5 ships BusyBox 1.30.1, where `text (a ? b : c)` is a call."""
+    code = "\n".join(
+        re.sub(r'"[^"]*"', '""', line)
+        for line in SCRIPT.read_text().splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    calls = set(re.findall(r"\b([A-Za-z_]\w*) \(", code))
+    assert calls <= {"if", "for", "while", "in", "return", "print", "printf"}

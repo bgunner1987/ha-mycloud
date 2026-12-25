@@ -61,6 +61,9 @@ power_state() {   # asks without waking; the same query as the integration
     done
 }
 
+# BusyBox 1.30 (My Cloud OS 5) takes "name (" in awk for a function call, so never
+# put a bracket after a variable name when joining text.
+#
 # One line: uptime|disk counters|open connections "localport:remote ip,..."
 # Counters: name=reads,sectors read,writes,sectors written
 OWN_IP=; OWN_PORT=
@@ -93,7 +96,7 @@ sample() {
             if (ip != "IPv6" && ip !~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) ip = "Internet"
             if (port >= 32768 && port != 32400) port = "ausgehend"
             key = port ":" ip
-            if (!(key in seen)) { seen[key] = 1; list = list (list == "" ? "" : ",") key }
+            if (!(key in seen)) { seen[key] = 1; if (list != "") list = list ","; list = list key }
         }
         close(file)
     }
@@ -102,7 +105,7 @@ sample() {
         file = proc "/diskstats"
         while ((getline line < file) > 0) {
             split(line, f, " ")
-            if (f[3] ~ /^sd[a-z][0-9]*$/) io = io (io == "" ? "" : ";") f[3] "=" f[4] "," f[6] "," f[8] "," f[10]
+            if (f[3] ~ /^sd[a-z][0-9]*$/) { if (io != "") io = io ";"; io = io f[3] "=" f[4] "," f[6] "," f[8] "," f[10] }
         }
         connections(proc "/net/tcp"); connections(proc "/net/tcp6")
         print up "|" io "|" list
@@ -153,7 +156,7 @@ finish() {
         function readable(list,  k, m, a, b, out, text) {
             m = split(list, a, ","); out = ""
             for (k = 1; k <= m; k++) { split(a[k], b, ":"); text = label(b[1]) " " b[2]
-                if (index(out, text) == 0) out = out (out == "" ? "" : ", ") text }
+                if (index(out, text) == 0) { if (out != "") out = out ", "; out = out text } }
             return out == "" ? "keine Verbindung" : out
         }
         $1 == "P" { npower++; ptime[npower] = $2; pstate[npower] = $3; next }
@@ -214,7 +217,7 @@ finish() {
             for (i = 2; i <= n; i++) if (hit[i]) {
                 gap = up[i] - quiet
                 if (gap >= 60 && shown < 40) { shown++
-                    list = con[i]; for (k = i - 1; k >= 1 && up[i] - up[k] <= 35; k--) if (con[k] != "") list = list (list == "" ? "" : ",") con[k]
+                    list = con[i]; for (k = i - 1; k >= 1 && up[i] - up[k] <= 35; k--) if (con[k] != "") { if (list != "") list = list ","; list = list con[k] }
                     print hms(clock + up[i] - start) "  nach " mins(gap) " Ruhe:" what[i] "  | " readable(list) }
                 quiet = up[i] }
             if (!shown) print "keine"
@@ -279,6 +282,14 @@ echo "Fenster offen lassen. Strg+C beendet frueher und zeigt trotzdem den Berich
         [ -n "$(tr -d '\0' < "$file" 2>/dev/null)" ] && cat "${file%cmdline}comm" 2>/dev/null
     done | sort -u | awk '{ if (length(line $0) > 95) { print "  " line; line = "" } line = line " " $0 } END { print "  " line }'
 } > "$WORK/system" 2>/dev/null
+
+problem=$(sample 2>&1)
+case $problem in
+    *"|${DISKS%% *}="*) ;;
+    *)  echo "Die Messung funktioniert auf dieser NAS nicht, Abbruch. Bitte diese Zeilen schicken:"
+        printf '%s\n' "$problem" | head -5; busybox 2>&1 | head -1
+        rm -rf "$WORK"; exit 1;;
+esac
 
 echo "Selbsttest: Loest die Schlaf-Abfrage der Integration selbst Zugriffe aus? (etwa 30 s)"
 idle=0; asked=0; round=0
