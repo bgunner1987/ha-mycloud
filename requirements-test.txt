@@ -4,3 +4,6 @@ asyncssh==2.24.0
 ruff==0.16.6
 voluptuous-serialize==2.7.0
 wdnas-client==0.9.4
+# The version Home Assistant 2026.10 itself pins; the test plugin patches it,
+# but does not limit it, and version 10 removed the patched function.
+habluetooth==7.1.2
