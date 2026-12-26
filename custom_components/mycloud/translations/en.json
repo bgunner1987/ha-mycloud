@@ -2,31 +2,44 @@
     "config": {
         "step": {
             "user": {
-                "description": "Configure access to the WD My Cloud API. Optional sleep-aware polling checks every disk over SSH and performs full API polls only for a confirmed wake phase or when the API interval is due. Power checks default to 10 seconds. The minimum API interval is {minimum_interval} seconds.",
+                "description": "Configure access to the WD My Cloud API. Optional sleep-aware polling checks the power state of every disk over SSH and reads the API only while all disks are awake.",
                 "data": {
                     "Host": "Host",
                     "Username": "Username",
                     "Password": "Password",
                     "Version": "My Cloud OS version",
-                    "update_interval": "API update interval (seconds)",
-                    "power_probe_interval": "Disk power probe interval (seconds)",
                     "sleep_aware_enabled": "Enable sleep-aware polling",
+                    "power_probe_method": "Disk power probe method",
+                    "drive_devices": "Drive devices",
                     "ssh_port": "SSH port",
                     "ssh_username": "SSH username",
-                    "ssh_password": "SSH password",
-                    "drive_devices": "Drive devices",
-                    "power_probe_method": "Disk power probe method"
+                    "ssh_password": "SSH password"
                 },
                 "data_description": {
-                    "update_interval": "Legacy polling interval, and the minimum spacing for periodic full API snapshots in sleep-aware mode. Does not control disk power checks.",
-                    "power_probe_interval": "Non-waking SSH probe using the selected method. Default and minimum 10 seconds.",
-                    "sleep_aware_enabled": "Off by default. Requires SSH and the selected probe tool on the NAS. Unknown states block the WD API; confirmed Sleeping states remain visible. After a failed check the next one waits twice as long, up to 15 minutes.",
-                    "ssh_password": "Stored by Home Assistant. Use a dedicated credential where possible and restrict access to Home Assistant backups.",
-                    "drive_devices": "Comma-separated whole-disk paths, for example /dev/sda,/dev/sdc.",
-                    "power_probe_method": "hdparm preserves the existing default. smartctl (SAT) also recognizes IDLE_A/B/C and requires smartctl 7.2 or newer. Queries CHECK POWER MODE only, without SMART data or device-type autodetection.",
                     "Host": "IP address or host name of the NAS, without http:// or https://, for example 192.168.1.10.",
                     "Username": "Admin user of the NAS web interface. The integration signs in with it to read the system information.",
                     "Password": "Password of that user. It is checked before the entry is created.",
+                    "Version": "Major firmware version of the NAS: 2 (firmware 2.x, My Cloud OS 3) or 5 (firmware 5.x, My Cloud OS 5).",
+                    "sleep_aware_enabled": "Off by default. Requires SSH and the selected probe tool on the NAS. While a disk sleeps or its state is unknown, the API is not read and the last values stay visible. After a failed check the next one waits twice as long, up to 15 minutes.",
+                    "power_probe_method": "hdparm preserves the existing default. smartctl (SAT) also recognizes IDLE_A/B/C and requires smartctl 7.2 or newer. Queries CHECK POWER MODE only, without SMART data or device-type autodetection.",
+                    "drive_devices": "Comma-separated whole-disk paths, for example /dev/sda,/dev/sdc.",
+                    "ssh_port": "Port of the SSH server on the NAS, usually 22.",
+                    "ssh_username": "SSH user of the NAS. It must be allowed to run the selected probe tool on the disks.",
+                    "ssh_password": "Stored by Home Assistant. Use a dedicated credential where possible and restrict access to Home Assistant backups."
+                }
+            },
+            "reconfigure": {
+                "description": "Change the address, the credentials or the firmware version of this NAS. The new values are checked with one login, which can wake sleeping disks.",
+                "data": {
+                    "Host": "Host",
+                    "Username": "Username",
+                    "Password": "Password",
+                    "Version": "My Cloud OS version"
+                },
+                "data_description": {
+                    "Host": "IP address or host name of the NAS, without http:// or https://, for example 192.168.1.10.",
+                    "Username": "Admin user of the NAS web interface. The integration signs in with it to read the system information.",
+                    "Password": "Password of that user. It is checked before the change is saved.",
                     "Version": "Major firmware version of the NAS: 2 (firmware 2.x, My Cloud OS 3) or 5 (firmware 5.x, My Cloud OS 5)."
                 }
             },
@@ -52,36 +65,163 @@
         "abort": {
             "already_configured": "This NAS is already configured.",
             "reauth_successful": "The new credentials were saved.",
-            "wrong_device": "The NAS at this address is not the NAS of this entry (different serial number)."
+            "wrong_device": "The NAS at this address is not the NAS of this entry (different serial number).",
+            "reconfigure_successful": "The new connection settings were saved."
         }
     },
     "options": {
-        "error": {
-            "invalid_drive_devices": "Enter unique whole-disk paths separated by commas, for example /dev/sda,/dev/sdc. Partitions and shell commands are not allowed."
-        },
         "step": {
             "init": {
-                "title": "Polling options",
-                "description": "Sleep-aware polling checks every configured drive with the selected SSH probe method and performs full API polls only for a confirmed wake phase or when the API interval is due. Power checks default to 10 seconds. The minimum API interval is {minimum_interval} seconds.",
+                "title": "Sleep-aware polling",
+                "description": "Sleep-aware polling checks every configured drive over SSH and reads the API only while all of them are awake: once when they have woken up, then at the API interval.",
                 "data": {
-                    "update_interval": "API update interval (seconds)",
-                    "power_probe_interval": "Disk power probe interval (seconds)",
                     "sleep_aware_enabled": "Enable sleep-aware polling",
+                    "power_probe_method": "Disk power probe method",
+                    "drive_devices": "Drive devices",
                     "ssh_port": "SSH port",
                     "ssh_username": "SSH username",
-                    "ssh_password": "SSH password",
-                    "drive_devices": "Drive devices",
-                    "power_probe_method": "Disk power probe method"
+                    "ssh_password": "SSH password"
                 },
                 "data_description": {
-                    "update_interval": "Legacy polling interval, and the minimum spacing for periodic full API snapshots in sleep-aware mode. Does not control disk power checks.",
-                    "power_probe_interval": "Non-waking SSH probe using the selected method. Default and minimum 10 seconds.",
-                    "sleep_aware_enabled": "Off by default. Requires SSH and the selected probe tool on the NAS. Unknown states block the WD API; confirmed Sleeping states remain visible. After a failed check the next one waits twice as long, up to 15 minutes.",
-                    "ssh_password": "Stored by Home Assistant. Use a dedicated credential where possible and restrict access to Home Assistant backups.",
+                    "sleep_aware_enabled": "Off by default. Requires SSH and the selected probe tool on the NAS. While a disk sleeps or its state is unknown, the API is not read and the last values stay visible. After a failed check the next one waits twice as long, up to 15 minutes.",
+                    "power_probe_method": "hdparm preserves the existing default. smartctl (SAT) also recognizes IDLE_A/B/C and requires smartctl 7.2 or newer. Queries CHECK POWER MODE only, without SMART data or device-type autodetection.",
                     "drive_devices": "Comma-separated whole-disk paths, for example /dev/sda,/dev/sdc.",
-                    "power_probe_method": "hdparm preserves the existing default. smartctl (SAT) also recognizes IDLE_A/B/C and requires smartctl 7.2 or newer. Queries CHECK POWER MODE only, without SMART data or device-type autodetection."
+                    "ssh_port": "Port of the SSH server on the NAS, usually 22.",
+                    "ssh_username": "SSH user of the NAS. It must be allowed to run the selected probe tool on the disks.",
+                    "ssh_password": "Stored by Home Assistant. Use a dedicated credential where possible and restrict access to Home Assistant backups."
                 }
             }
+        },
+        "error": {
+            "invalid_drive_devices": "Enter unique whole-disk paths separated by commas, for example /dev/sda,/dev/sdc. Partitions and shell commands are not allowed."
+        }
+    },
+    "selector": {
+        "power_probe_method": {
+            "options": {
+                "hdparm": "hdparm",
+                "smartctl_sat": "smartctl (SAT)"
+            }
+        }
+    },
+    "entity": {
+        "sensor": {
+            "cpu_usage": {
+                "name": "CPU Usage"
+            },
+            "memory_usage": {
+                "name": "Memory Usage"
+            },
+            "total_storage": {
+                "name": "Total Storage"
+            },
+            "used_storage": {
+                "name": "Used Storage"
+            },
+            "unused_storage": {
+                "name": "Unused Storage"
+            },
+            "disk_size": {
+                "name": "Size"
+            },
+            "volume_size": {
+                "name": "Size"
+            },
+            "disk_healthy": {
+                "name": "Healthy",
+                "state": {
+                    "on": "Yes",
+                    "off": "No"
+                }
+            },
+            "disk_failed": {
+                "name": "Failed",
+                "state": {
+                    "on": "Yes",
+                    "off": "No"
+                }
+            },
+            "disk_over_temp": {
+                "name": "Over Temperature",
+                "state": {
+                    "on": "Yes",
+                    "off": "No"
+                }
+            },
+            "disk_sleep": {
+                "name": "Sleeping",
+                "state": {
+                    "on": "Yes",
+                    "off": "No"
+                }
+            },
+            "volume_mounted": {
+                "name": "Mounted",
+                "state": {
+                    "on": "Yes",
+                    "off": "No"
+                }
+            },
+            "volume_unlocked": {
+                "name": "Unlocked",
+                "state": {
+                    "on": "Yes",
+                    "off": "No"
+                }
+            },
+            "volume_encrypted": {
+                "name": "Encrypted",
+                "state": {
+                    "on": "Yes",
+                    "off": "No"
+                }
+            },
+            "power_probe": {
+                "name": "Power probe",
+                "state": {
+                    "api_failed": "NAS could not be read",
+                    "interval_due": "Reading the NAS (interval due)",
+                    "interval_wait": "Waiting for the API interval",
+                    "mixed": "Some disks are asleep",
+                    "not_checked": "Not checked yet",
+                    "probe_error": "Check over SSH failed",
+                    "snapshot_updated": "NAS values updated",
+                    "standby": "All disks are asleep",
+                    "wake_phase": "Reading the NAS (disks woke up)"
+                }
+            }
+        }
+    },
+    "exceptions": {
+        "api_credentials_rejected": {
+            "message": "WD API rejected the credentials: {reason}"
+        },
+        "api_snapshot_failed": {
+            "message": "WD API snapshot failed: {reason}"
+        },
+        "first_setup_pending": {
+            "message": "Sleep-aware polling found sleeping or unknown disks and no cached data. Wake the NAS disks once to complete the first setup; no WD API request was sent."
+        },
+        "api_interval_wait": {
+            "message": "The WD API poll failed and no cached data is available. Waiting for the configured API interval or an integration restart before retrying."
+        }
+    },
+    "issues": {
+        "ssh_authentication_failed": {
+            "title": "SSH login to the My Cloud NAS fails",
+            "description": "The NAS of \"{title}\" repeatedly rejected the SSH login of sleep-aware polling, so its entities are unavailable.\n\nOpen the settings of the integration entry and check the SSH username and password. Also check that SSH is still switched on in the web interface of the NAS: a firmware update can turn it off. This message disappears after the next successful check."
+        },
+        "ssh_host_key_mismatch": {
+            "title": "SSH host key of the My Cloud NAS has changed",
+            "description": "The NAS of \"{title}\" presents a different SSH host key than before, so sleep-aware polling no longer connects to it and its entities are unavailable.\n\nThis is expected after a factory reset, a firmware reinstallation or a replaced NAS. If none of that happened, another device may be answering at this address; do not continue before you have checked that.\n\nTo accept the new key, delete the integration entry and add it again: this also deletes the stored key."
+        },
+        "ssh_drive_device_missing": {
+            "title": "A configured disk of the My Cloud NAS is missing",
+            "description": "The NAS of \"{title}\" has no disk at one of the configured paths: {drive_devices}. Sleep-aware polling cannot tell whether all disks are awake, so its entities are unavailable.\n\nA disk may have failed or been removed, or the paths changed after a restart. Check the disks in the web interface of the NAS, then correct the drive devices in the settings of the integration entry."
+        },
+        "ssh_probe_program_missing": {
+            "title": "The probe tool is missing on the My Cloud NAS",
+            "description": "The selected disk power probe tool was not found on the NAS of \"{title}\", so its entities are unavailable.\n\nSelect the other probe method in the settings of the integration entry, or install the tool again. A firmware update can remove it."
         }
     }
 }

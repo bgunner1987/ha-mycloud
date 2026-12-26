@@ -1,157 +1,191 @@
 """Sensors of a WD My Cloud NAS, its disks and volumes."""
 
-from __future__ import annotations
+from typing import Any, override
 
-import logging
-
-from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import EntityCategory, UnitOfInformation, UnitOfTemperature
+from homeassistant.const import (
+    PERCENTAGE,
+    STATE_OFF,
+    STATE_ON,
+    EntityCategory,
+    UnitOfInformation,
+    UnitOfTemperature,
+)
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, HOST
 from .coordinator import MyCloudConfigEntry, MyCloudDataUpdateCoordinator
-from .entity import MyCloudEntity
+from .entity import MyCloudCachedEntity, MyCloudEntity
 from .power_probe import POWER_ACTIVE, POWER_STANDBY
-
-_LOGGER = logging.getLogger(__name__)
 
 # All values come from the coordinator; entities never poll on their own.
 PARALLEL_UPDATES = 0
 
+MANUFACTURER = "Western Digital"
 
-def _entities_from_snapshot(
-    hass: HomeAssistant,
-    entry: MyCloudConfigEntry,
-    coordinator: MyCloudDataUpdateCoordinator,
-):
-    """Build entities only after device identity is available in a snapshot."""
-    device_info_data = coordinator.data["device_info"]
-    system_version_data = coordinator.data["system_version"]
-    serial_number = device_info_data["serial_number"]
-    device_name = device_info_data["name"]
 
-    device = DeviceInfo(
-        identifiers={(DOMAIN, serial_number)},
-        name=device_name,
-        manufacturer="Western Digital",
-        model=device_info_data["description"],
-        sw_version=system_version_data["firmware"],
+def _nas_device_info(entry: MyCloudConfigEntry, snapshot: dict[str, Any]) -> DeviceInfo:
+    """Describe the NAS itself."""
+    device_info = snapshot["device_info"]
+    return DeviceInfo(
+        identifiers={(DOMAIN, device_info["serial_number"])},
+        name=device_info["name"],
+        manufacturer=MANUFACTURER,
+        model=device_info["description"],
+        serial_number=device_info["serial_number"],
+        sw_version=snapshot["system_version"]["firmware"],
+        configuration_url=f"http://{entry.data[HOST]}",
     )
-    # Disks and volumes link to the NAS by its device registry id. Register the
-    # NAS first, so the id exists before the child devices refer to it.
-    nas_device_id = dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, serial_number)},
-        name=device_name,
-        manufacturer="Western Digital",
-        model=device_info_data["description"],
-        sw_version=system_version_data["firmware"],
-    ).id
-    _set_unique_id_once(hass, entry, serial_number)
 
-    sensors_to_add = [
-        MyCloudCPUSensor(coordinator, device, serial_number, device_name),
-        MyCloudMemorySensor(coordinator, device, serial_number, device_name),
-        MyCloudTotalStorageSensor(coordinator, device, serial_number, device_name),
-        MyCloudUsedStorageSensor(coordinator, device, serial_number, device_name),
-        MyCloudUnusedStorageSensor(coordinator, device, serial_number, device_name),
+
+def _nas_entities(
+    coordinator: MyCloudDataUpdateCoordinator,
+    device: DeviceInfo,
+    snapshot: dict[str, Any],
+) -> list[SensorEntity]:
+    """Return the sensors of the NAS itself."""
+    serial_number = snapshot["device_info"]["serial_number"]
+    device_name = snapshot["device_info"]["name"]
+    return [
+        entity_class(coordinator, device, serial_number, device_name)
+        for entity_class in (
+            MyCloudCPUSensor,
+            MyCloudMemorySensor,
+            MyCloudTotalStorageSensor,
+            MyCloudUsedStorageSensor,
+            MyCloudUnusedStorageSensor,
+        )
     ]
 
-    disks = coordinator.data["system_info"]["disks"]
-    # Only validated configuration contributes command paths. API names are
-    # untrusted identifiers and must match a configured basename exactly.
-    configured_drives = {
-        path.rsplit("/", 1)[-1]: path for path in coordinator.drive_devices
-    }
-    for disk in disks:
-        api_name = disk.get("name")
-        drive_device = (
-            configured_drives.get(api_name) if isinstance(api_name, str) else None
+
+def _disk_entities(
+    coordinator: MyCloudDataUpdateCoordinator,
+    nas_device: dr.DeviceEntry,
+    nas_name: str,
+    disk: dict[str, Any],
+) -> list[SensorEntity]:
+    """Return the sensors of one disk, on a device linked to the NAS."""
+    disk_serial = disk["sn"]
+    disk_name = f"{nas_name} Disk {disk['name']}"
+    device = DeviceInfo(
+        identifiers={(DOMAIN, disk_serial)},
+        name=disk_name,
+        manufacturer=MANUFACTURER,
+        model=disk["model"],
+        serial_number=disk_serial,
+        # Versions before 1.5.0 showed the NAS firmware here.
+        sw_version=None,
+        hw_version=disk["rev"],
+        via_device_id=nas_device.id,
+    )
+    return [
+        *(
+            entity_class(coordinator, device, disk_serial, disk_name, disk)
+            for entity_class in (
+                MyCloudDiskTempSensor,
+                MyCloudDiskHealthySensor,
+                MyCloudDiskFailedSensor,
+                MyCloudDiskOverTempSensor,
+                MyCloudDiskSizeSensor,
+            )
+        ),
+        MyCloudDiskSleepSensor(
+            coordinator,
+            device,
+            disk_serial,
+            disk_name,
+            disk,
+            coordinator.drive_device_of(disk),
+        ),
+    ]
+
+
+def _volume_entities(
+    coordinator: MyCloudDataUpdateCoordinator,
+    nas_device: dr.DeviceEntry,
+    nas_name: str,
+    nas_serial: str,
+    volume: dict[str, Any],
+) -> list[SensorEntity]:
+    """Return the sensors of one volume, on a device linked to the NAS."""
+    device = DeviceInfo(
+        identifiers={(DOMAIN, volume["id"])},
+        name=f"{nas_name} {volume['label']}",
+        manufacturer=MANUFACTURER,
+        model="Storage Volume",
+        via_device_id=nas_device.id,
+    )
+    return [
+        entity_class(coordinator, device, nas_serial, volume["id"])
+        for entity_class in (
+            MyCloudVolumeSizeSensor,
+            MyCloudVolumeMountedSensor,
+            MyCloudVolumeUnlockedSensor,
+            MyCloudVolumeEncryptedSensor,
         )
-        if coordinator.power_client is not None and drive_device is None:
-            _LOGGER.debug("Ignoring API disk not present in configured drive devices")
+    ]
+
+
+def _volume_unique_id(nas_serial: str, volume_id: str, key: str) -> str:
+    """Return the unique id of a volume entity."""
+    return f"{nas_serial}_volume_{volume_id}_{key}"
+
+
+@callback
+def _migrate_volume_unique_ids(
+    hass: HomeAssistant,
+    entry: MyCloudConfigEntry,
+    nas_name: str,
+    nas_serial: str,
+    volume: dict[str, Any],
+) -> None:
+    """Give volume entities of versions before 1.5.0 a stable unique id.
+
+    The old ids were built from the names of the NAS and the volume, so renaming
+    either replaced the entities, and from the bare volume number, which every
+    NAS uses. The entity registry keeps entity ids, names and history.
+    """
+    volume_id = volume["id"]
+    device = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, volume_id), entry.entry_id
+    )
+    if device is None:
+        return
+    entity_registry = er.async_get(hass)
+    entities = er.async_entries_for_device(
+        entity_registry, device.id, include_disabled_entities=True
+    )
+    for key, current_old_id in (
+        ("size", f"{volume_id}_volume_size"),
+        ("mounted", f"{nas_name} {volume['label']}_volume_mounted"),
+        ("unlocked", f"{nas_name} {volume['label']}_volume_unlocked"),
+        ("encrypted", f"{nas_name} {volume['label']}_volume_encrypted"),
+    ):
+        new_id = _volume_unique_id(nas_serial, volume_id, key)
+        if entity_registry.async_get_entity_id("sensor", DOMAIN, new_id):
             continue
-        disk_serial = disk["sn"]
-        disk_name = f"{device_name} Disk {disk['name']}"
-        disk_model = disk["model"]
-
-        disk_device = DeviceInfo(
-            identifiers={(DOMAIN, disk_serial)},
-            name=disk_name,
-            manufacturer="Western Digital",
-            model=disk_model,
-            sw_version=system_version_data["firmware"],
-            hw_version=disk["rev"],
-            via_device_id=nas_device_id,
+        old_entities = [
+            entity
+            for entity in entities
+            if entity.platform == DOMAIN
+            and entity.config_entry_id == entry.entry_id
+            and entity.unique_id.endswith(f"_volume_{key}")
+        ]
+        if not old_entities:
+            continue
+        # Earlier renames may have left more than one; the entity in use wins.
+        in_use = next(
+            (entity for entity in old_entities if entity.unique_id == current_old_id),
+            old_entities[-1],
         )
-
-        sensors_to_add.extend(
-            [
-                MyCloudDiskTempSensor(
-                    coordinator, disk_device, disk_serial, disk_name, disk
-                ),
-                MyCloudDiskHealthySensor(
-                    coordinator, disk_device, disk_serial, disk_name, disk
-                ),
-                MyCloudDiskSleepSensor(
-                    coordinator,
-                    disk_device,
-                    disk_serial,
-                    disk_name,
-                    disk,
-                    drive_device,
-                ),
-                MyCloudDiskFailedSensor(
-                    coordinator, disk_device, disk_serial, disk_name, disk
-                ),
-                MyCloudDiskOverTempSensor(
-                    coordinator, disk_device, disk_serial, disk_name, disk
-                ),
-                MyCloudDiskSizeSensor(
-                    coordinator, disk_device, disk_serial, disk_name, disk
-                ),
-            ]
-        )
-
-    volumes = coordinator.data["system_info"]["volumes"]
-    for volume in volumes:
-        volume_id = volume["id"]
-        volume_name = f"{device_name} {volume['label']}"
-
-        volume_device = DeviceInfo(
-            identifiers={(DOMAIN, volume_id)},
-            name=volume_name,
-            manufacturer="Western Digital",
-            model="Storage Volume",
-            via_device_id=nas_device_id,
-        )
-
-        sensors_to_add.extend(
-            [
-                MyCloudVolumeSizeSensor(
-                    coordinator, volume_device, volume_name, volume
-                ),
-                MyCloudVolumeMountedSensor(
-                    coordinator, volume_device, volume_name, volume
-                ),
-                MyCloudVolumeUnlockedSensor(
-                    coordinator, volume_device, volume_name, volume
-                ),
-                MyCloudVolumeEncryptedSensor(
-                    coordinator, volume_device, volume_name, volume
-                ),
-            ]
-        )
-
-    return sensors_to_add
+        entity_registry.async_update_entity(in_use.entity_id, new_unique_id=new_id)
 
 
 def _set_unique_id_once(
@@ -174,64 +208,131 @@ async def async_setup_entry(
     entry: MyCloudConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Add the entities of one My Cloud entry from the coordinator's data."""
+    """Add the entities of the NAS, and of its disks and volumes as they appear.
+
+    Sleep-aware mode without a stored snapshot starts empty: the device
+    identifiers come from the first WD snapshot, which is only read once the
+    disks are awake. The listener then adds the entities, instead of delaying
+    the setup or inventing identifiers. It never causes a request itself.
+    """
     coordinator = entry.runtime_data
-
-    if coordinator.power_client is not None:
-        # Entry-scoped identity is stable even before the NAS serial is known.
-        async_add_entities([MyCloudProbeDiagnosticSensor(coordinator, entry.entry_id)])
-
-    if coordinator.data is not None:
-        async_add_entities(_entities_from_snapshot(hass, entry, coordinator))
-        return
-
-    # Sleep-aware mode without a cached snapshot: device identifiers come from
-    # the first WD snapshot, which only happens once the disks are awake. Add
-    # the entities then, instead of delaying setup or inventing identifiers.
-    remove_listener = None
+    device_registry = dr.async_get(hass)
+    known_devices: set[str] = set()
+    last_snapshot: dict[str, Any] | None = None
 
     @callback
-    def add_entities_after_first_snapshot() -> None:
-        nonlocal remove_listener
-        if coordinator.data is None or remove_listener is None:
+    def async_add_new_devices() -> None:
+        nonlocal last_snapshot
+        snapshot = coordinator.snapshot
+        if coordinator.data is None or snapshot is None or snapshot is last_snapshot:
             return
-        remove_listener()
-        remove_listener = None
-        async_add_entities(_entities_from_snapshot(hass, entry, coordinator))
+        last_snapshot = snapshot
 
-    remove_listener = coordinator.async_add_listener(add_entities_after_first_snapshot)
+        nas_info = _nas_device_info(entry, snapshot)
+        nas_serial = snapshot["device_info"]["serial_number"]
+        nas_name = snapshot["device_info"]["name"]
+        # Disks and volumes link to the NAS by its device registry id, so it has
+        # to be registered first. This also updates a changed firmware version.
+        nas_device = device_registry.async_get_or_create_from_info(
+            config_entry_id=entry.entry_id, device_info=nas_info
+        )
+        _set_unique_id_once(hass, entry, nas_serial)
 
-    @callback
-    def remove_pending_listener() -> None:
-        nonlocal remove_listener
-        if remove_listener is not None:
-            remove_listener()
-            remove_listener = None
+        # A device the user deleted while it was missing is new when it returns.
+        current_devices = coordinator.current_device_ids
+        for device_id in known_devices - current_devices:
+            if not device_registry.async_get_device_by_identifier(
+                (DOMAIN, device_id), entry.entry_id
+            ):
+                known_devices.discard(device_id)
 
-    entry.async_on_unload(remove_pending_listener)
+        entities: list[SensorEntity] = []
+        if nas_serial not in known_devices:
+            entities += _nas_entities(coordinator, nas_info, snapshot)
+        for disk in coordinator.disks:
+            if disk["sn"] not in known_devices:
+                entities += _disk_entities(coordinator, nas_device, nas_name, disk)
+        for volume in coordinator.volumes:
+            if volume["id"] not in known_devices:
+                _migrate_volume_unique_ids(hass, entry, nas_name, nas_serial, volume)
+                entities += _volume_entities(
+                    coordinator, nas_device, nas_name, nas_serial, volume
+                )
+        known_devices.update(current_devices)
+        if entities:
+            async_add_entities(entities)
+
+    async_add_new_devices()
+    entry.async_on_unload(coordinator.async_add_listener(async_add_new_devices))
+
+    if coordinator.power_client is None:
+        return
+    device_info = None
+    if entry.unique_id is not None:
+        nas_identifier = (DOMAIN, entry.unique_id)
+        if not device_registry.async_get_device_by_identifier(
+            nas_identifier, entry.entry_id
+        ):
+            # The name follows with the first snapshot.
+            device_registry.async_get_or_create(
+                config_entry_id=entry.entry_id,
+                identifiers={nas_identifier},
+                manufacturer=MANUFACTURER,
+                name="WD My Cloud",
+            )
+        device_info = DeviceInfo(identifiers={nas_identifier})
+    async_add_entities(
+        [MyCloudProbeDiagnosticSensor(coordinator, entry.entry_id, device_info)]
+    )
 
 
 class MyCloudProbeDiagnosticSensor(MyCloudEntity, SensorEntity):
     """Always available, including blocked first setup with no NAS snapshot."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:harddisk"
+    _attr_translation_key = "power_probe"
+    _attr_device_class = SensorDeviceClass.ENUM
+    # The decision "unknown" is reported as the unknown state of the entity.
+    _attr_options = [
+        "api_failed",
+        "interval_due",
+        "interval_wait",
+        "mixed",
+        "not_checked",
+        "probe_error",
+        "snapshot_updated",
+        "standby",
+        "wake_phase",
+    ]
 
-    def __init__(self, coordinator, entry_id):
+    def __init__(
+        self,
+        coordinator: MyCloudDataUpdateCoordinator,
+        entry_id: str,
+        device_info: DeviceInfo | None,
+    ) -> None:
+        """Identify by entry: the NAS serial may not be known yet."""
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry_id}_power_probe_diagnostic"
-        self._attr_name = "My Cloud Power Probe"
+        self._attr_device_info = device_info
 
     @property
-    def available(self):
+    @override
+    def available(self) -> bool:
+        """Stay available, to explain why the other entities are not."""
         return True
 
     @property
-    def native_value(self):
-        return self.coordinator.runtime_diagnostics["api_poll_decision"]
+    @override
+    def native_value(self) -> str | None:
+        """Return why the WD API was or was not read in the last cycle."""
+        decision = self.coordinator.runtime_diagnostics["api_poll_decision"]
+        return decision if decision in self._attr_options else None
 
     @property
-    def extra_state_attributes(self):
+    @override
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return every diagnostic of the probe and the WD API poll."""
         return {
             **self.coordinator.runtime_diagnostics,
             **self.coordinator.power_probe_diagnostics,
@@ -239,360 +340,373 @@ class MyCloudProbeDiagnosticSensor(MyCloudEntity, SensorEntity):
         }
 
 
-class MyCloudCachedEntity(MyCloudEntity):
-    """Expose cache freshness without changing entity identity or value."""
+class MyCloudOnOffSensor(MyCloudCachedEntity, SensorEntity):
+    """An on/off value.
+
+    These entities have been in the sensor domain from the start. As binary
+    sensors they would get new entity IDs and lose their history, so they stay
+    sensors with the two states on and off.
+    """
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [STATE_ON, STATE_OFF]
 
     @property
-    def available(self) -> bool:
-        """Unavailable while the NAS cannot be read; sleeping disks are fine."""
-        return super().available and self.coordinator.nas_data_current
+    def is_on(self) -> bool | None:
+        """Return the value, None while it is not known."""
+        raise NotImplementedError
 
     @property
-    def extra_state_attributes(self):
-        return {
-            "data_stale": bool(self.coordinator.data.get("data_stale", False)),
-            "last_successful_update": self.coordinator.data.get("last_full_update"),
-            **self.coordinator.power_probe_diagnostics,
-            **self.coordinator.api_diagnostics,
-            **self.coordinator.runtime_diagnostics,
-        }
+    @override
+    def native_value(self) -> str | None:
+        """Return the value as on or off."""
+        if (is_on := self.is_on) is None:
+            return None
+        return STATE_ON if is_on else STATE_OFF
 
 
-class MyCloudSensorBase(MyCloudCachedEntity, SensorEntity):
-    def __init__(self, coordinator, device_info, serial_number, device_name, key, name, unit=None, device_class=None):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_{key}"
-        self._attr_name = name
-        self._attr_native_unit_of_measurement = unit
-        self._attr_device_class = device_class
-        self._attr_state_class = SensorStateClass.MEASUREMENT
+class MyCloudStorageSensor(MyCloudCachedEntity, SensorEntity):
+    """A storage size, reported in bytes and shown in terabytes."""
+
+    _attr_device_class = SensorDeviceClass.DATA_SIZE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
+    _attr_suggested_unit_of_measurement = UnitOfInformation.TERABYTES
+
 
 # -- System --
 
-class MyCloudCPUSensor(MyCloudSensorBase):
-    def __init__(self, coordinator, device_info, serial_number, device_name):
-        super().__init__(
-            coordinator,
-            device_info,
-            serial_number,
-            device_name,
-            "cpu_usage",
-            "CPU Usage",
-            unit="%"
-        )
-        self._attr_icon = "mdi:cpu-64-bit"
 
-    @property
-    def native_value(self):
-        return self.coordinator.data["system_status"]["cpu"]
+class MyCloudNasEntity(MyCloudCachedEntity):
+    """Entity of the NAS itself."""
 
-class MyCloudMemorySensor(MyCloudSensorBase):
-    def __init__(self, coordinator, device_info, serial_number, device_name):
-        super().__init__(
-            coordinator,
-            device_info,
-            serial_number,
-            device_name,
-            "memory_usage",
-            "Memory Usage",
-            unit="%"
-        )
-        self._attr_icon = "mdi:memory"
+    _attr_translation_key: str
 
-    @property
-    def native_value(self):
-        mem_data = self.coordinator.data["system_status"]["memory"]
-        total = mem_data["total"]
-        used = total - mem_data["unused"]
-        if total > 0:
-            return round((used / total) * 100, 2)
-        return None
-    
-class MyCloudTotalStorageSensor(MyCloudCachedEntity, SensorEntity):
-    _attr_device_class = SensorDeviceClass.DATA_SIZE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
-
-    _attr_suggested_unit_of_measurement = UnitOfInformation.TERABYTES
-    _attr_icon = "mdi:database"
-    
-
-    def __init__(self, coordinator, device_info, serial_number, device_name):
+    def __init__(
+        self,
+        coordinator: MyCloudDataUpdateCoordinator,
+        device_info: DeviceInfo,
+        serial_number: str,
+        device_name: str,
+    ) -> None:
+        """Identify the value by the NAS serial number."""
         super().__init__(coordinator)
         self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_total_storage"
-        self._attr_name = "Total Storage"
+        self._attr_unique_id = f"{serial_number}_{self._attr_translation_key}"
 
-    @property
-    def native_value(self):
-        size_data = self.coordinator.data["system_info"]["size"]
-        return int(size_data["total"])
 
-class MyCloudUsedStorageSensor(MyCloudCachedEntity, SensorEntity):
-    _attr_device_class = SensorDeviceClass.DATA_SIZE
+class MyCloudCPUSensor(MyCloudNasEntity, SensorEntity):
+    """CPU load."""
+
+    _attr_translation_key = "cpu_usage"
+    _attr_native_unit_of_measurement = PERCENTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
-
-    _attr_suggested_unit_of_measurement = UnitOfInformation.TERABYTES
-    _attr_icon = "mdi:database-minus"
-
-    def __init__(self, coordinator, device_info, serial_number, device_name):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_used_storage"
-        self._attr_name = "Used Storage"
 
     @property
-    def native_value(self):
-        size_data = self.coordinator.data["system_info"]["size"]
-        return int(size_data["used"])
+    @override
+    def native_value(self) -> int:
+        """Return the CPU load in percent."""
+        cpu: int = self.coordinator.data["system_status"]["cpu"]
+        return cpu
 
-class MyCloudUnusedStorageSensor(MyCloudCachedEntity, SensorEntity):
-    _attr_device_class = SensorDeviceClass.DATA_SIZE
+
+class MyCloudMemorySensor(MyCloudNasEntity, SensorEntity):
+    """Share of the memory in use."""
+
+    _attr_translation_key = "memory_usage"
+    _attr_native_unit_of_measurement = PERCENTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
-
-    _attr_suggested_unit_of_measurement = UnitOfInformation.TERABYTES
-    _attr_icon = "mdi:database-plus"
-
-    def __init__(self, coordinator, device_info, serial_number, device_name):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_unused_storage"
-        self._attr_name = "Unused Storage"
 
     @property
-    def native_value(self):
-        size_data = self.coordinator.data["system_info"]["size"]
-        return int(size_data["unused"])
+    @override
+    def native_value(self) -> float | None:
+        """Return the used memory in percent."""
+        memory = self.coordinator.data["system_status"]["memory"]
+        total: int = memory["total"]
+        used: int = total - memory["unused"]
+        return round((used / total) * 100, 2) if total > 0 else None
+
+
+class MyCloudNasStorageSensor(MyCloudNasEntity, MyCloudStorageSensor):
+    """A storage size over all volumes."""
+
+    _size_key: str
+
+    @property
+    @override
+    def native_value(self) -> int:
+        """Return the size in bytes."""
+        return int(self.coordinator.data["system_info"]["size"][self._size_key])
+
+
+class MyCloudTotalStorageSensor(MyCloudNasStorageSensor):
+    """Total storage."""
+
+    _attr_translation_key = "total_storage"
+    _size_key = "total"
+
+
+class MyCloudUsedStorageSensor(MyCloudNasStorageSensor):
+    """Used storage."""
+
+    _attr_translation_key = "used_storage"
+    _size_key = "used"
+
+
+class MyCloudUnusedStorageSensor(MyCloudNasStorageSensor):
+    """Unused storage."""
+
+    _attr_translation_key = "unused_storage"
+    _size_key = "unused"
+
 
 # -- Disks --
 
-class MyCloudDiskTempSensor(MyCloudCachedEntity, SensorEntity):
+
+class MyCloudDiskEntity(MyCloudCachedEntity):
+    """Entity of one disk, recognized by its serial number.
+
+    The name (sda) belongs to the slot: after a disk was replaced it stands for
+    another disk, whose values must not appear in the history of the old one.
+    """
+
+    _unique_id_key: str
+
+    def __init__(
+        self,
+        coordinator: MyCloudDataUpdateCoordinator,
+        device_info: DeviceInfo,
+        serial_number: str,
+        disk_name: str,
+        disk: dict[str, Any],
+    ) -> None:
+        """Identify the value by the disk serial number."""
+        super().__init__(coordinator)
+        self._attr_device_info = device_info
+        self._attr_unique_id = f"{serial_number}_{self._unique_id_key}"
+        self._serial_number = serial_number
+
+    @property
+    def _disk(self) -> dict[str, Any] | None:
+        """Return the values of this disk, None once the NAS stopped reporting it."""
+        disk: dict[str, Any]
+        for disk in self.coordinator.data["system_info"]["disks"]:
+            if disk["sn"] == self._serial_number:
+                return disk
+        return None
+
+    @property
+    @override
+    def available(self) -> bool:
+        """Unavailable also when the disk is gone."""
+        return super().available and self._disk is not None
+
+
+class MyCloudDiskTempSensor(MyCloudDiskEntity, SensorEntity):
+    """Disk temperature."""
+
     _attr_device_class = SensorDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
     _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_icon = "mdi:thermometer"
-
-    def __init__(self, coordinator, device_info, serial_number, disk_name, disk):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_disk_temp"
-        self._attr_name = "Temperature"
-        self._disk_name = disk['name']
+    _unique_id_key = "disk_temp"
 
     @property
-    def native_value(self):
-        disks = self.coordinator.data.get("system_info", {}).get("disks", [])
-        for disk in disks:
-            if disk["name"] == self._disk_name:
-                try:
-                    return float(disk["temp"])
-                except (TypeError, ValueError):
-                    return None
-        return None
+    @override
+    def native_value(self) -> float | None:
+        """Return the temperature in degrees Celsius."""
+        if (disk := self._disk) is None:
+            return None
+        try:
+            return float(disk["temp"])
+        except TypeError, ValueError:
+            return None
 
-class MyCloudDiskSizeSensor(MyCloudCachedEntity, SensorEntity):
-    _attr_device_class = SensorDeviceClass.DATA_SIZE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
 
-    _attr_suggested_unit_of_measurement = UnitOfInformation.TERABYTES
-    _attr_icon = "mdi:harddisk"
+class MyCloudDiskSizeSensor(MyCloudDiskEntity, MyCloudStorageSensor):
+    """Disk size."""
 
-    def __init__(self, coordinator, device_info, serial_number, disk_name, disk):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_disk_size"
-        self._attr_name = "Size"
-        self._disk_name = disk['name']
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "disk_size"
+    _unique_id_key = "disk_size"
 
     @property
-    def native_value(self):
-        disks = self.coordinator.data["system_info"]["disks"]
-        for disk in disks:
-            if disk["name"] == self._disk_name:
-                return int(disk["size"])
-        return None
-    
-class MyCloudDiskHealthySensor(MyCloudCachedEntity, BinarySensorEntity):
-    _attr_icon = "mdi:shield-check"
-    def __init__(self, coordinator, device_info, serial_number, disk_name, disk):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_disk_healthy"
-        self._attr_name = "Healthy"
-        self._disk_name = disk['name']
+    @override
+    def native_value(self) -> int | None:
+        """Return the size in bytes."""
+        return None if (disk := self._disk) is None else int(disk["size"])
+
+
+class MyCloudDiskOnOffSensor(MyCloudDiskEntity, MyCloudOnOffSensor):
+    """A yes/no value of a disk, as reported by the WD API."""
+
+    _value_key: str
 
     @property
-    def is_on(self):
-        disks = self.coordinator.data["system_info"]["disks"]
-        for disk in disks:
-            if disk["name"] == self._disk_name:
-                return disk["healthy"]
-        return False
+    @override
+    def is_on(self) -> bool | None:
+        """Return the reported value."""
+        return None if (disk := self._disk) is None else bool(disk[self._value_key])
 
-class MyCloudDiskSleepSensor(MyCloudCachedEntity, BinarySensorEntity):
-    _attr_icon = "mdi:sleep"
+
+class MyCloudDiskHealthySensor(MyCloudDiskOnOffSensor):
+    """Whether the NAS considers the disk healthy."""
+
+    _attr_translation_key = "disk_healthy"
+    _unique_id_key = "disk_healthy"
+    _value_key = "healthy"
+
+
+class MyCloudDiskFailedSensor(MyCloudDiskOnOffSensor):
+    """Whether the disk has failed."""
+
+    _attr_translation_key = "disk_failed"
+    _unique_id_key = "disk_failed"
+    _value_key = "failed"
+
+
+class MyCloudDiskOverTempSensor(MyCloudDiskOnOffSensor):
+    """Whether the disk is too hot."""
+
+    _attr_translation_key = "disk_over_temp"
+    _unique_id_key = "disk_over_temp"
+    _value_key = "over_temp"
+
+
+class MyCloudDiskSleepSensor(MyCloudDiskOnOffSensor):
+    """Whether the disk sleeps, from the SSH probe or else from the WD API."""
+
+    _attr_translation_key = "disk_sleep"
+    _unique_id_key = "disk_sleep"
+    _value_key = "sleep"
+
     def __init__(
         self,
-        coordinator,
-        device_info,
-        serial_number,
-        disk_name,
-        disk,
-        drive_device=None,
-    ):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_disk_sleep"
-        self._attr_name = "Sleeping"
-        self._disk_name = disk['name']
+        coordinator: MyCloudDataUpdateCoordinator,
+        device_info: DeviceInfo,
+        serial_number: str,
+        disk_name: str,
+        disk: dict[str, Any],
+        drive_device: str | None = None,
+    ) -> None:
+        """Remember the device path the power probe reports the state for."""
+        super().__init__(coordinator, device_info, serial_number, disk_name, disk)
         self._drive_device = drive_device
 
     @property
-    def available(self):
-        power_states = self.coordinator.visible_power_states
-        if self.coordinator.data.get("sleep_aware_enabled"):
-            return (
-                self._drive_device is not None
-                and self._drive_device in power_states
-                and power_states.get(self._drive_device) in (
-                    POWER_ACTIVE,
-                    POWER_STANDBY,
-                )
-                and super().available
-            )
+    def _power_state(self) -> str | None:
+        """Return the last confirmed state of the SSH power probe."""
+        if self._drive_device is None:
+            return None
+        return self.coordinator.visible_power_states.get(self._drive_device)
+
+    @property
+    @override
+    def available(self) -> bool:
+        """In sleep-aware mode, available from the first conclusive probe on."""
+        if self.coordinator.data.get("sleep_aware_enabled") and (
+            self._power_state not in (POWER_ACTIVE, POWER_STANDBY)
+        ):
+            return False
         return super().available
 
     @property
-    def is_on(self):
-        power_state = self.coordinator.visible_power_states.get(self._drive_device)
-        if power_state == POWER_STANDBY:
+    @override
+    def is_on(self) -> bool | None:
+        """Return whether the disk sleeps."""
+        if (power_state := self._power_state) == POWER_STANDBY:
             return True
         if power_state == POWER_ACTIVE:
             return False
         if self.coordinator.data.get("sleep_aware_enabled"):
             return None
-        disks = self.coordinator.data["system_info"]["disks"]
-        for disk in disks:
-            if disk["name"] == self._disk_name:
-                return disk["sleep"]
-        return False
+        return super().is_on
 
-class MyCloudDiskFailedSensor(MyCloudCachedEntity, BinarySensorEntity):
-    _attr_icon = "mdi:alert"
-    def __init__(self, coordinator, device_info, serial_number, disk_name, disk):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_disk_failed"
-        self._attr_name = "Failed"
-        self._disk_name = disk['name']
-
-    @property
-    def is_on(self):
-        disks = self.coordinator.data["system_info"]["disks"]
-        for disk in disks:
-            if disk["name"] == self._disk_name:
-                return disk["failed"]
-        return False
-
-class MyCloudDiskOverTempSensor(MyCloudCachedEntity, BinarySensorEntity):
-    _attr_icon = "mdi:thermometer-alert"
-    def __init__(self, coordinator, device_info, serial_number, disk_name, disk):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{serial_number}_disk_over_temp"
-        self._attr_name = "Over Temperature"
-        self._disk_name = disk['name']
-
-    @property
-    def is_on(self):
-        disks = self.coordinator.data["system_info"]["disks"]
-        for disk in disks:
-            if disk["name"] == self._disk_name:
-                return disk["over_temp"]
-        return False
 
 # -- Volumes --
 
-class MyCloudVolumeSizeSensor(MyCloudCachedEntity, SensorEntity):
-    _attr_device_class = SensorDeviceClass.DATA_SIZE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
 
-    _attr_suggested_unit_of_measurement = UnitOfInformation.TERABYTES
-    _attr_icon = "mdi:harddisk"
+class MyCloudVolumeEntity(MyCloudCachedEntity):
+    """Entity of one volume."""
 
-    def __init__(self, coordinator, device_info, volume_name, volume):
+    _value_key: str
+
+    def __init__(
+        self,
+        coordinator: MyCloudDataUpdateCoordinator,
+        device_info: DeviceInfo,
+        nas_serial: str,
+        volume_id: str,
+    ) -> None:
+        """Identify the value by the NAS and the volume number."""
         super().__init__(coordinator)
         self._attr_device_info = device_info
-        self._attr_unique_id = f"{volume['id']}_volume_size"
-        self._attr_name = "Size"
-        self._volume_id = volume['id']
+        self._attr_unique_id = _volume_unique_id(nas_serial, volume_id, self._value_key)
+        self._volume_id = volume_id
 
     @property
-    def native_value(self):
-        volumes = self.coordinator.data.get("system_info", {}).get("volumes", [])
-        for volume in volumes:
+    def _volume(self) -> dict[str, Any] | None:
+        """Return the values of this volume, None once it is not reported."""
+        volume: dict[str, Any]
+        for volume in self.coordinator.data["system_info"]["volumes"]:
             if volume["id"] == self._volume_id:
-                try:
-                    return int(volume["size"])
-                except (TypeError, ValueError):
-                    return None
+                return volume
         return None
 
-class MyCloudVolumeMountedSensor(MyCloudCachedEntity, BinarySensorEntity):
-    _attr_icon = "mdi:folder-pound"
+    @property
+    @override
+    def available(self) -> bool:
+        """Unavailable also when the volume is gone."""
+        return super().available and self._volume is not None
 
-    def __init__(self, coordinator, device_info, volume_name, volume):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{volume_name}_volume_mounted"
-        self._attr_name = "Mounted"
-        self._volume_name = volume['name']
+
+class MyCloudVolumeSizeSensor(MyCloudVolumeEntity, MyCloudStorageSensor):
+    """Volume size."""
+
+    _attr_translation_key = "volume_size"
+    _value_key = "size"
 
     @property
-    def is_on(self):
-        volumes = self.coordinator.data["system_info"]["volumes"]
-        for volume in volumes:
-            if volume["name"] == self._volume_name:
-                return volume["mounted"]
-        return False
+    @override
+    def native_value(self) -> int | None:
+        """Return the size in bytes."""
+        if (volume := self._volume) is None:
+            return None
+        try:
+            return int(volume["size"])
+        except TypeError, ValueError:
+            return None
 
-class MyCloudVolumeUnlockedSensor(MyCloudCachedEntity, BinarySensorEntity):
-    _attr_icon = "mdi:lock-open"
 
-    def __init__(self, coordinator, device_info, volume_name, volume):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{volume_name}_volume_unlocked"
-        self._attr_name = "Unlocked"
-        self._volume_name = volume['name']
+class MyCloudVolumeOnOffSensor(MyCloudVolumeEntity, MyCloudOnOffSensor):
+    """A yes/no value of a volume."""
 
     @property
-    def is_on(self):
-        volumes = self.coordinator.data["system_info"]["volumes"]
-        for volume in volumes:
-            if volume["name"] == self._volume_name:
-                return volume["unlocked"]
-        return False
-        
-class MyCloudVolumeEncryptedSensor(MyCloudCachedEntity, BinarySensorEntity):
-    _attr_icon = "mdi:lock"
+    @override
+    def is_on(self) -> bool | None:
+        """Return the reported value."""
+        return (
+            None if (volume := self._volume) is None else bool(volume[self._value_key])
+        )
 
-    def __init__(self, coordinator, device_info, volume_name, volume):
-        super().__init__(coordinator)
-        self._attr_device_info = device_info
-        self._attr_unique_id = f"{volume_name}_volume_encrypted"
-        self._attr_name = "Encrypted"
-        self._volume_name = volume['name']
 
-    @property
-    def is_on(self):
-        volumes = self.coordinator.data["system_info"]["volumes"]
-        for volume in volumes:
-            if volume["name"] == self._volume_name:
-                return volume["encrypted"]
-        return False
+class MyCloudVolumeMountedSensor(MyCloudVolumeOnOffSensor):
+    """Whether the volume is mounted."""
+
+    _attr_translation_key = "volume_mounted"
+    _value_key = "mounted"
+
+
+class MyCloudVolumeUnlockedSensor(MyCloudVolumeOnOffSensor):
+    """Whether an encrypted volume is unlocked."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "volume_unlocked"
+    _value_key = "unlocked"
+
+
+class MyCloudVolumeEncryptedSensor(MyCloudVolumeOnOffSensor):
+    """Whether the volume is encrypted."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "volume_encrypted"
+    _value_key = "encrypted"

@@ -1,50 +1,51 @@
 """Config and options flows for My Cloud."""
 
-from __future__ import annotations
-
 import asyncio
-import logging
 from collections.abc import Mapping
-from typing import Any
+import logging
+from typing import Any, override
 
 import aiohttp
-import voluptuous as vol
-from homeassistant import config_entries
-from homeassistant.config_entries import ConfigFlowResult
+import probatio
+from wdnas_client import client as nas_client
+
+from homeassistant.config_entries import (
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+    OptionsFlowWithReload,
+)
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
-from wdnas_client import client as nas_client
 
 from .api_diagnostics import describe_api_error
 from .const import (
     API_TIMEOUT,
     CONF_DRIVE_DEVICES,
-    CONF_POWER_PROBE_INTERVAL,
     CONF_POWER_PROBE_METHOD,
     CONF_SLEEP_AWARE_ENABLED,
     CONF_SSH_PASSWORD,
     CONF_SSH_PORT,
     CONF_SSH_USERNAME,
-    CONF_UPDATE_INTERVAL,
     DEFAULT_DRIVE_DEVICES,
-    DEFAULT_POWER_PROBE_INTERVAL,
     DEFAULT_POWER_PROBE_METHOD,
     DEFAULT_SSH_PORT,
     DEFAULT_SSH_USERNAME,
-    DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
     HOST,
-    MIN_POWER_PROBE_INTERVAL,
     PASSWORD,
     PROBE_METHOD_HDPARM,
     PROBE_METHOD_SMARTCTL_SAT,
     USERNAME,
     VERSION,
 )
+from .coordinator import MyCloudConfigEntry
 from .power_probe import parse_drive_devices
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ _LOGGER = logging.getLogger(__name__)
 _PASSWORD_SELECTOR = TextSelector(
     TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="current-password")
 )
+_CONNECTION_KEYS = (HOST, USERNAME, PASSWORD, VERSION)
 
 
 async def _async_read_serial_number(data: Mapping[str, Any]) -> str:
@@ -71,11 +73,13 @@ async def _async_read_serial_number(data: Mapping[str, Any]) -> str:
     return serial_number
 
 
-async def _async_try_connect(data: Mapping[str, Any]) -> tuple[str | None, dict[str, str]]:
+async def _async_try_connect(
+    data: Mapping[str, Any],
+) -> tuple[str | None, dict[str, str]]:
     """Return the serial number, or the form error for a failed login."""
     try:
         serial_number = await _async_read_serial_number(data)
-    except (TimeoutError, aiohttp.ClientError, OSError):
+    except TimeoutError, aiohttp.ClientError, OSError:
         return None, {"base": "connection"}
     except Exception as err:
         if describe_api_error(err).error_type == "authentication_failed":
@@ -85,210 +89,151 @@ async def _async_try_connect(data: Mapping[str, Any]) -> tuple[str | None, dict[
     return serial_number, {}
 
 
-def _validate_drive_devices(value: str) -> str:
-    """Validate submitted text, never use this function in a frontend schema."""
-    if not isinstance(value, str):
-        raise TypeError("Drive devices must be comma-separated text")
-    return ",".join(parse_drive_devices(value))
+def _connection_schema(current: Mapping[str, Any]) -> probatio.Schema:
+    """Return the fields of the WD API access; the password is never prefilled."""
+    return probatio.Schema(
+        {
+            probatio.Required(HOST, default=current.get(HOST, probatio.UNDEFINED)): str,
+            probatio.Required(
+                USERNAME, default=current.get(USERNAME, probatio.UNDEFINED)
+            ): str,
+            probatio.Required(probatio.Secret(PASSWORD)): _PASSWORD_SELECTOR,
+            probatio.Required(
+                VERSION, default=current.get(VERSION, probatio.UNDEFINED)
+            ): probatio.All(probatio.Coerce(int), probatio.In([2, 5])),
+        }
+    )
 
 
-class MyCloudOptionsFlowHandler(config_entries.OptionsFlow):
-    """Manage polling and optional SSH sleep-awareness."""
-
-    async def async_step_init(self, user_input=None):
-        errors = {}
-        current = dict(self.config_entry.options)
-        if user_input is not None:
-            current.update(user_input)
-            current.setdefault(CONF_POWER_PROBE_INTERVAL, DEFAULT_POWER_PROBE_INTERVAL)
-            current.setdefault(CONF_POWER_PROBE_METHOD, DEFAULT_POWER_PROBE_METHOD)
-            try:
-                current[CONF_DRIVE_DEVICES] = _validate_drive_devices(
-                    current.get(CONF_DRIVE_DEVICES, DEFAULT_DRIVE_DEVICES)
-                )
-            except (TypeError, ValueError):
-                errors[CONF_DRIVE_DEVICES] = "invalid_drive_devices"
-                if not isinstance(current.get(CONF_DRIVE_DEVICES), str):
-                    current[CONF_DRIVE_DEVICES] = ""
-            else:
-                return self.async_create_entry(title="", data=current)
-
-        options_schema = vol.Schema(
-            {
-                vol.Optional(
-                    CONF_POWER_PROBE_METHOD,
-                    default=current.get(
-                        CONF_POWER_PROBE_METHOD, DEFAULT_POWER_PROBE_METHOD
-                    ),
-                ): vol.In({
-                    PROBE_METHOD_HDPARM: "hdparm",
-                    PROBE_METHOD_SMARTCTL_SAT: "smartctl (SAT)",
-                }),
-                vol.Optional(
-                    CONF_POWER_PROBE_INTERVAL,
-                    default=current.get(
-                        CONF_POWER_PROBE_INTERVAL, DEFAULT_POWER_PROBE_INTERVAL
-                    ),
-                ): vol.All(vol.Coerce(int), vol.Range(min=MIN_POWER_PROBE_INTERVAL)),
-                vol.Optional(
-                    CONF_UPDATE_INTERVAL,
-                    default=current.get(
-                        CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL
-                    ),
-                ): vol.All(vol.Coerce(int), vol.Range(min=30)),
-                vol.Optional(
-                    CONF_SLEEP_AWARE_ENABLED,
-                    default=current.get(CONF_SLEEP_AWARE_ENABLED, False),
-                ): bool,
-                vol.Optional(
-                    CONF_SSH_PORT,
-                    default=current.get(CONF_SSH_PORT, DEFAULT_SSH_PORT),
-                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
-                vol.Optional(
-                    CONF_SSH_USERNAME,
-                    default=current.get(CONF_SSH_USERNAME, DEFAULT_SSH_USERNAME),
-                ): vol.All(str, vol.Length(min=1)),
-                vol.Optional(
-                    CONF_SSH_PASSWORD,
-                    default=current.get(CONF_SSH_PASSWORD, ""),
-                ): TextSelector(
-                    TextSelectorConfig(
-                        type=TextSelectorType.PASSWORD,
-                        autocomplete="current-password",
-                    )
+def _sleep_aware_schema(current: Mapping[str, Any]) -> probatio.Schema:
+    """Return the fields of the optional SSH power probe."""
+    return probatio.Schema(
+        {
+            probatio.Optional(
+                CONF_SLEEP_AWARE_ENABLED,
+                default=current.get(CONF_SLEEP_AWARE_ENABLED, False),
+            ): bool,
+            probatio.Optional(
+                CONF_POWER_PROBE_METHOD,
+                default=current.get(
+                    CONF_POWER_PROBE_METHOD, DEFAULT_POWER_PROBE_METHOD
                 ),
-                vol.Optional(
-                    CONF_DRIVE_DEVICES,
-                    default=current.get(CONF_DRIVE_DEVICES, DEFAULT_DRIVE_DEVICES),
-                ): str,
-            }
-        )
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=[PROBE_METHOD_HDPARM, PROBE_METHOD_SMARTCTL_SAT],
+                    translation_key="power_probe_method",
+                )
+            ),
+            probatio.Optional(
+                CONF_DRIVE_DEVICES,
+                default=current.get(CONF_DRIVE_DEVICES, DEFAULT_DRIVE_DEVICES),
+            ): str,
+            probatio.Optional(
+                CONF_SSH_PORT,
+                default=current.get(CONF_SSH_PORT, DEFAULT_SSH_PORT),
+            ): probatio.All(probatio.Coerce(int), probatio.Range(min=1, max=65535)),
+            probatio.Optional(
+                CONF_SSH_USERNAME,
+                default=current.get(CONF_SSH_USERNAME, DEFAULT_SSH_USERNAME),
+            ): probatio.All(str, probatio.Length(min=1)),
+            probatio.Optional(
+                probatio.Secret(CONF_SSH_PASSWORD),
+                default=current.get(CONF_SSH_PASSWORD, ""),
+            ): _PASSWORD_SELECTOR,
+        }
+    )
 
+
+def _normalize_drive_devices(user_input: dict[str, Any]) -> dict[str, str]:
+    """Normalize the submitted device paths, or return the form error."""
+    try:
+        devices = parse_drive_devices(user_input[CONF_DRIVE_DEVICES])
+    except ValueError:
+        return {CONF_DRIVE_DEVICES: "invalid_drive_devices"}
+    user_input[CONF_DRIVE_DEVICES] = ",".join(devices)
+    return {}
+
+
+class MyCloudOptionsFlowHandler(OptionsFlowWithReload):
+    """Manage the optional SSH sleep-awareness."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the sleep-aware settings; this contacts nothing."""
+        errors: dict[str, str] = {}
+        # Keeps the intervals that versions before 1.5.0 offered here.
+        current = {**self.config_entry.options, **(user_input or {})}
+        if user_input is not None:
+            errors = _normalize_drive_devices(current)
+            if not errors:
+                return self.async_create_entry(data=current)
         return self.async_show_form(
-            step_id="init",
-            data_schema=options_schema,
-            errors=errors,
-            description_placeholders={"minimum_interval": "30"},
+            step_id="init", data_schema=_sleep_aware_schema(current), errors=errors
         )
 
 
-class MyCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+class MyCloudConfigFlow(ConfigFlow, domain=DOMAIN):
     """Configure the WD API connection."""
 
     VERSION = 2
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry):
+    @override
+    def async_get_options_flow(config_entry: MyCloudConfigEntry) -> OptionsFlow:
+        """Return the options flow."""
         return MyCloudOptionsFlowHandler()
 
-    async def async_step_user(self, user_input=None) -> ConfigFlowResult:
-        errors = {}
+    @override
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Add a NAS after one successful login."""
+        errors: dict[str, str] = {}
         current = dict(user_input or {})
-        current.setdefault(CONF_POWER_PROBE_INTERVAL, DEFAULT_POWER_PROBE_INTERVAL)
-        current.setdefault(CONF_POWER_PROBE_METHOD, DEFAULT_POWER_PROBE_METHOD)
         if user_input is not None:
-            try:
-                current[CONF_DRIVE_DEVICES] = _validate_drive_devices(
-                    current.get(CONF_DRIVE_DEVICES, DEFAULT_DRIVE_DEVICES)
-                )
-            except (TypeError, ValueError):
-                errors[CONF_DRIVE_DEVICES] = "invalid_drive_devices"
-                if not isinstance(current.get(CONF_DRIVE_DEVICES), str):
-                    current[CONF_DRIVE_DEVICES] = ""
-            else:
-                current[HOST] = current[HOST].strip()
+            current[HOST] = current[HOST].strip()
+            serial_number = None
+            errors = _normalize_drive_devices(current)
+            if not errors:
                 serial_number, errors = await _async_try_connect(current)
             if not errors:
                 await self.async_set_unique_id(serial_number)
                 self._abort_if_unique_id_configured(updates={HOST: current[HOST]})
-                data = {
-                    key: current[key]
-                    for key in (HOST, USERNAME, PASSWORD, VERSION)
-                }
-                options = {
-                    key: current[key]
-                    for key in (
-                        CONF_UPDATE_INTERVAL,
-                        CONF_POWER_PROBE_INTERVAL,
-                        CONF_POWER_PROBE_METHOD,
-                        CONF_SLEEP_AWARE_ENABLED,
-                        CONF_SSH_PORT,
-                        CONF_SSH_USERNAME,
-                        CONF_SSH_PASSWORD,
-                        CONF_DRIVE_DEVICES,
-                    )
-                }
+                data = {key: current.pop(key) for key in _CONNECTION_KEYS}
                 return self.async_create_entry(
-                    title="WD My Cloud Integration", data=data, options=options
+                    title="WD My Cloud Integration", data=data, options=current
                 )
-
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    CONF_POWER_PROBE_METHOD,
-                    default=current.get(
-                        CONF_POWER_PROBE_METHOD, DEFAULT_POWER_PROBE_METHOD
-                    ),
-                ): vol.In({
-                    PROBE_METHOD_HDPARM: "hdparm",
-                    PROBE_METHOD_SMARTCTL_SAT: "smartctl (SAT)",
-                }),
-                vol.Optional(
-                    CONF_POWER_PROBE_INTERVAL,
-                    default=current.get(
-                        CONF_POWER_PROBE_INTERVAL, DEFAULT_POWER_PROBE_INTERVAL
-                    ),
-                ): vol.All(vol.Coerce(int), vol.Range(min=MIN_POWER_PROBE_INTERVAL)),
-                vol.Required(HOST, default=current.get(HOST, vol.UNDEFINED)): str,
-                vol.Required(USERNAME, default=current.get(USERNAME, vol.UNDEFINED)): str,
-                vol.Required(
-                    PASSWORD, default=current.get(PASSWORD, vol.UNDEFINED)
-                ): TextSelector(
-                    TextSelectorConfig(
-                        type=TextSelectorType.PASSWORD,
-                        autocomplete="current-password",
-                    )
-                ),
-                vol.Required(
-                    VERSION, default=current.get(VERSION, vol.UNDEFINED)
-                ): vol.All(vol.Coerce(int), vol.In([2, 5])),
-                vol.Optional(
-                    CONF_UPDATE_INTERVAL,
-                    default=current.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
-                ): vol.All(vol.Coerce(int), vol.Range(min=30)),
-                vol.Optional(
-                    CONF_SLEEP_AWARE_ENABLED,
-                    default=current.get(CONF_SLEEP_AWARE_ENABLED, False),
-                ): bool,
-                vol.Optional(
-                    CONF_SSH_PORT, default=current.get(CONF_SSH_PORT, DEFAULT_SSH_PORT)
-                ): vol.All(
-                    vol.Coerce(int), vol.Range(min=1, max=65535)
-                ),
-                vol.Optional(
-                    CONF_SSH_USERNAME,
-                    default=current.get(CONF_SSH_USERNAME, DEFAULT_SSH_USERNAME),
-                ): vol.All(str, vol.Length(min=1)),
-                vol.Optional(
-                    CONF_SSH_PASSWORD, default=current.get(CONF_SSH_PASSWORD, "")
-                ): TextSelector(
-                    TextSelectorConfig(
-                        type=TextSelectorType.PASSWORD,
-                        autocomplete="current-password",
-                    )
-                ),
-                vol.Optional(
-                    CONF_DRIVE_DEVICES,
-                    default=current.get(CONF_DRIVE_DEVICES, DEFAULT_DRIVE_DEVICES),
-                ): str,
-            }
-        )
         return self.async_show_form(
             step_id="user",
-            data_schema=schema,
+            data_schema=_connection_schema(current).extend(
+                _sleep_aware_schema(current).schema
+            ),
             errors=errors,
-            description_placeholders={"minimum_interval": "30"},
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change address, credentials or firmware version of the same NAS."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        current = {**entry.data, **(user_input or {})}
+        if user_input is not None:
+            current[HOST] = current[HOST].strip()
+            serial_number, errors = await _async_try_connect(current)
+            if not errors:
+                await self.async_set_unique_id(serial_number)
+                if entry.unique_id is None:
+                    self._abort_if_unique_id_configured()
+                else:
+                    self._abort_if_unique_id_mismatch(reason="wrong_device")
+                return self.async_update_reload_and_abort(entry, data=current)
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=_connection_schema(current),
+            errors=errors,
         )
 
     async def async_step_reauth(
@@ -316,13 +261,12 @@ class MyCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
-                        USERNAME,
-                        default=(user_input or entry.data).get(USERNAME, vol.UNDEFINED),
+                    probatio.Required(
+                        USERNAME, default=(user_input or entry.data)[USERNAME]
                     ): str,
-                    vol.Required(PASSWORD): _PASSWORD_SELECTOR,
+                    probatio.Required(probatio.Secret(PASSWORD)): _PASSWORD_SELECTOR,
                 }
             ),
             errors=errors,

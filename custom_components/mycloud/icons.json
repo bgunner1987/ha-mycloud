@@ -1,0 +1,51 @@
+{
+  "entity": {
+    "sensor": {
+      "cpu_usage": {
+        "default": "mdi:cpu-64-bit"
+      },
+      "disk_failed": {
+        "default": "mdi:alert"
+      },
+      "disk_healthy": {
+        "default": "mdi:shield-check"
+      },
+      "disk_over_temp": {
+        "default": "mdi:thermometer-alert"
+      },
+      "disk_size": {
+        "default": "mdi:harddisk"
+      },
+      "disk_sleep": {
+        "default": "mdi:sleep"
+      },
+      "memory_usage": {
+        "default": "mdi:memory"
+      },
+      "power_probe": {
+        "default": "mdi:harddisk"
+      },
+      "total_storage": {
+        "default": "mdi:database"
+      },
+      "unused_storage": {
+        "default": "mdi:database-plus"
+      },
+      "used_storage": {
+        "default": "mdi:database-minus"
+      },
+      "volume_encrypted": {
+        "default": "mdi:lock"
+      },
+      "volume_mounted": {
+        "default": "mdi:folder-pound"
+      },
+      "volume_size": {
+        "default": "mdi:harddisk"
+      },
+      "volume_unlocked": {
+        "default": "mdi:lock-open"
+      }
+    }
+  }
+}
