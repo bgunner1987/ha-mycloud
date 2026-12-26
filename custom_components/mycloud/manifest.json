@@ -17,7 +17,7 @@
   "issue_tracker": "https://github.com/bgunner1987/ha-mycloud/issues",
   "quality_scale": "silver",
   "requirements": [
-    "asyncssh==2.24.1",
+    "asyncssh>=2.24.1",
     "wdnas-client==0.9.4"
   ],
   "version": "1.5.0"

@@ -77,6 +77,8 @@ class TaskTrackingHass:
 
 
 class LifecycleConfigEntry:
+    entry_id = "test"
+    title = "NAS"
     """Mirror ConfigEntry ownership and automatic cancellation on unload."""
 
     def __init__(self):
@@ -436,6 +438,9 @@ async def test_probe_loop_uses_config_entry_background_task_and_is_idempotent():
 
 def test_failed_background_registration_closes_unowned_coroutine():
     class RejectingEntry:
+        entry_id = "test"
+        title = "NAS"
+
         coroutine = None
 
         def async_create_background_task(self, hass, coroutine, name):

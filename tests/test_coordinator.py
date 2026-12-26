@@ -6,6 +6,7 @@ import asyncio
 import logging
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -13,7 +14,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.mycloud import coordinator as coordinator_module
 from custom_components.mycloud.coordinator import (
-    FIRST_SETUP_MESSAGE,
+
     MyCloudDataUpdateCoordinator,
 )
 from custom_components.mycloud.power_probe import (
@@ -27,8 +28,8 @@ from custom_components.mycloud.sensor import MyCloudDiskTempSensor
 SAMPLE_DATA = {
     "system_info": {
         "disks": [
-            {"name": "1", "temp": 31, "sleep": False},
-            {"name": "2", "temp": 32, "sleep": False},
+            {"name": "1", "sn": "test", "temp": 31, "sleep": False},
+            {"name": "2", "sn": "test2", "temp": 32, "sleep": False},
         ],
         "volumes": [{"id": "vol1", "size": 100}],
         "size": {"total": 100, "used": 25, "unused": 75},
@@ -136,7 +137,7 @@ def make_coordinator(api, probe=None, with_cache=True, api_factory=None):
         api_client=api,
         store=store,
         update_interval=timedelta(seconds=600),
-        config_entry=object(),
+        config_entry=SimpleNamespace(entry_id="test", title="NAS"),
         cached_envelope=envelope,
         power_client=probe,
         api_client_factory=api_factory,
@@ -285,7 +286,8 @@ async def test_first_start_without_cache_does_not_wake_disks():
     with pytest.raises(UpdateFailed, match="Wake the NAS disks once") as err:
         await coordinator._async_update_data()
 
-    assert FIRST_SETUP_MESSAGE in str(err.value)
+    assert err.value.translation_key == "first_setup_pending"
+    assert "Wake the NAS disks once" in str(err.value)
     assert api.calls == []
 
 
@@ -418,16 +420,21 @@ async def test_api_diagnostics_are_safe_deduplicated_and_cleared(caplog):
 
     coordinator._last_api_attempt_at = "2020-01-01T00:00:00+00:00"
     with (
-        caplog.at_level(logging.WARNING, logger="test"),
+        caplog.at_level(logging.INFO, logger="test"),
         pytest.raises(UpdateFailed),
     ):
         await coordinator._async_update_data()
     assert coordinator.api_diagnostics["last_api_error_type"] == "timeout"
-    warnings = [
+    # A NAS that does not answer is no fault: one info line, no traceback.
+    unreachable = [
         record for record in caplog.records
-        if record.getMessage().startswith("WD API snapshot failed")
+        if record.getMessage().startswith("WD API is not reachable")
     ]
-    assert len(warnings) == 2
+    assert len(unreachable) == 1
+    assert unreachable[0].levelno == logging.INFO
+    assert unreachable[0].exc_info is None
+    assert secret not in caplog.text
+    assert len(warnings) == 1
 
     coordinator._last_api_attempt_at = "2020-01-01T00:00:00+00:00"
     result = await coordinator._async_update_data()
@@ -589,7 +596,7 @@ async def test_restart_allows_one_new_poll_with_persisted_snapshot():
         api_client=FakeAPI(),
         store=FakeStore(),
         update_interval=timedelta(seconds=600),
-        config_entry=object(),
+        config_entry=SimpleNamespace(entry_id="test", title="NAS"),
         cached_envelope=store.saved[-1],
         power_client=FakeProbe(ALL_ACTIVE),
     )
@@ -608,7 +615,11 @@ async def test_legacy_mode_still_polls_every_interval():
     for _ in range(3):
         result = await coordinator._async_update_data()
         assert result["data_stale"] is False
-    assert api.calls == ["enter"] + ["system_info", "system_status"] * 3
+    # The static data is read once per start, or a new firmware would never show.
+    assert api.calls == [
+        "enter", "system_info", "system_status", "device_info", "system_version",
+        *["system_info", "system_status"] * 2,
+    ]
 
 
 @pytest.mark.parametrize("sleep_aware,probe_seconds,expected_seconds", [

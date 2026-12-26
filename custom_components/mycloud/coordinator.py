@@ -18,6 +18,7 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
     UpdateFailedUnreachable,
 )
+from homeassistant.util import dt as dt_util
 
 from .api_diagnostics import (
     APIFailure,
@@ -35,14 +36,13 @@ from .const import (
     PROBE_METHOD_HDPARM,
     PROBE_METHOD_SMARTCTL_SAT,
 )
-from .power_probe import (
-    POWER_ACTIVE,
-    POWER_STANDBY,
-    POWER_UNKNOWN,
+from .power_probe import POWER_ACTIVE, POWER_STANDBY, POWER_UNKNOWN, SSHPowerStateClient
+from .probe_diagnostics import (
     PowerProbeError,
-    SSHPowerStateClient,
+    ProbeFailure,
+    describe_probe_error,
+    log_probe_failure,
 )
-from .probe_diagnostics import ProbeFailure, describe_probe_error, log_probe_failure
 
 _API_KEYS = ("system_info", "system_status", "device_info", "system_version")
 _KNOWN_POWER_STATES = (POWER_ACTIVE, POWER_STANDBY)
@@ -58,7 +58,7 @@ _DEFAULT_PROBE_RETRY_DELAYS = (2.0, 3.0)
 
 
 def _utc_now() -> str:
-    return datetime.now(UTC).isoformat()
+    return dt_util.utcnow().isoformat()
 
 
 def _is_http_403(err: Exception) -> bool:
@@ -357,7 +357,9 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         failures = min(self.consecutive_probe_failures, 16)
         if not failures:
             return interval
-        return min(interval * 2**failures, max(interval, MAX_POWER_PROBE_BACKOFF))
+        return min(
+            interval * float(2**failures), max(interval, MAX_POWER_PROBE_BACKOFF)
+        )
 
     @property
     def power_probe_task(self) -> asyncio.Task[None] | None:
@@ -463,7 +465,8 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._api_started:
             return
         try:
-            await self._api_client.__aenter__()
+            # The session stays open across polls, so no "async with" fits here.
+            await self._api_client.__aenter__()  # pylint: disable=unnecessary-dunder-call
         except BaseException:
             session = getattr(self._api_client, "session", None)
             if session is not None and not getattr(session, "closed", False):
@@ -523,7 +526,8 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         entered = False
         self._active_api_client = api_client
         try:
-            await api_client.__aenter__()
+            # Closed below in a shielded task, which "async with" cannot do.
+            await api_client.__aenter__()  # pylint: disable=unnecessary-dunder-call
             entered = True
             return await self._async_fetch_with_reauth(api_client)
         finally:
@@ -660,11 +664,9 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _record_probe_success(self, states: dict[str, str], check_time: str) -> None:
         # Only configured paths and known states leave the power client.
         self.power_states = {
-            device: (
-                states.get(device)
-                if states.get(device) in _KNOWN_POWER_STATES
-                else POWER_UNKNOWN
-            )
+            device: state
+            if (state := states.get(device)) in _KNOWN_POWER_STATES
+            else POWER_UNKNOWN
             for device in self.drive_devices
         }
         previous_failures = self.consecutive_probe_failures

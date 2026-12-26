@@ -65,7 +65,7 @@ class PowerProbeError(Exception):
         )
         self.duration_seconds = (
             round(duration_seconds, 3)
-            if type(duration_seconds) in (int, float) and duration_seconds >= 0
+            if duration_seconds is not None and duration_seconds >= 0
             else None
         )
         self.probe_type = (
@@ -125,7 +125,7 @@ def _safe_suffix(error: BaseException) -> str:
             for name, value in vars(socket).items()
             if name.startswith("EAI_") and type(value) is int
         }
-        return ": " + names.get(error.errno, "unspecified")
+        return ": " + names.get(error.errno or 0, "unspecified")
     if isinstance(error, OSError):
         # Export a symbolic, known errno only, never strerror/filename.
         return ": " + errno.errorcode.get(error.errno or 0, "unspecified")

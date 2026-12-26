@@ -32,7 +32,7 @@ def make_coordinator(power_state):
         visible_power_states={"/dev/sda": power_state},
         data={
             "system_info": {
-                "disks": [{"name": "1", "temp": 31, "sleep": False}]
+                "disks": [{"name": "1", "sn": "serial", "temp": 31, "sleep": False}]
             },
             "power_states": {"/dev/sda": power_state},
             "sleep_aware_enabled": True,

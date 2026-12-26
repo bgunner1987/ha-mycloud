@@ -338,7 +338,6 @@ class SSHPowerStateClient:
         self._drive_devices = parse_drive_devices(drive_devices)
         self._expected_fingerprint = expected_fingerprint
         self._fingerprint = expected_fingerprint
-        self._observed_fingerprint: str | None = None
         self._timeout = timeout
         self._connection: Any | None = None
         self._process: Any | None = None
@@ -374,16 +373,13 @@ class SSHPowerStateClient:
         """Return validated drive paths in configured order."""
         return self._drive_devices
 
-    def _fingerprint_seen(self, fingerprint: str) -> None:
-        self._observed_fingerprint = fingerprint
-
     async def _async_connect(self) -> asyncssh.SSHClientConnection:
         started = asyncio.get_running_loop().time()
+        # Filled by the validator when there is no pinned host key yet.
+        seen_fingerprints: list[str] = []
         validator = _PinnedSSHClient(
-            self._expected_fingerprint,
-            self._fingerprint_seen,
+            self._expected_fingerprint, seen_fingerprints.append
         )
-        self._observed_fingerprint = None
         try:
             connection = await asyncio.wait_for(
                 asyncssh.connect(
@@ -422,9 +418,9 @@ class SSHPowerStateClient:
 
         self._connection = connection
 
-        if self._expected_fingerprint is None and self._observed_fingerprint:
-            self._fingerprint = self._observed_fingerprint
-            self._expected_fingerprint = self._observed_fingerprint
+        if self._expected_fingerprint is None and seen_fingerprints:
+            self._fingerprint = seen_fingerprints[-1]
+            self._expected_fingerprint = seen_fingerprints[-1]
 
         return connection
 
@@ -474,7 +470,11 @@ class SSHPowerStateClient:
                 exit_status=result.exit_status,
                 duration_seconds=(asyncio.get_running_loop().time() - started),
             )
-        output = f"{result.stdout or ''}\n{result.stderr or ''}"
+        output = "\n".join(
+            stream
+            for stream in (result.stdout, result.stderr)
+            if isinstance(stream, str)
+        )
         try:
             if use_smartctl:
                 states = parse_smartctl_states(

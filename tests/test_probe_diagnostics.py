@@ -45,9 +45,15 @@ def test_real_exception_classification_is_safe(cause, expected, caplog):
     failure = describe_probe_error(wrapped(cause))
     assert failure.error_type == expected
     assert len(failure.chain) == 2
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         log_probe_failure(logging.getLogger("test.probe"), failure)
     record = caplog.records[-1]
+    # A NAS that is switched off is no fault.
+    assert record.levelno == (
+        logging.INFO
+        if expected in ("connection_failed", "timeout")
+        else logging.WARNING
+    )
     assert record.exc_info is None
     assert SECRET not in caplog.text
     assert SECRET not in json.dumps(failure.__dict__)
