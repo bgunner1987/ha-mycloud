@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.mycloud.const import (
@@ -192,11 +193,6 @@ class LoopClock:
         await hass.async_block_till_done()
 
 
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
-    """Load the integration from custom_components."""
-
-
 @pytest.fixture
 def nas() -> Generator[FakeNAS]:
     fake = FakeNAS()
@@ -241,7 +237,23 @@ def sleep_aware_entry(hass: HomeAssistant) -> MockConfigEntry:
         data=dict(ENTRY_DATA), options=dict(SLEEP_AWARE_OPTIONS),
     )
     entry.add_to_hass(hass)
+    # As left by versions before 1.5.0, which gave the sensor no device.
+    er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, f"{entry.entry_id}_power_probe_diagnostic",
+        suggested_object_id="my_cloud_power_probe", config_entry=entry,
+    )
     return entry
+
+
+def make_disk(name: str, serial: str, temp: int = 30) -> dict[str, Any]:
+    """Return one disk row as system_info reports it."""
+    return {**make_snapshot()["system_info"]["disks"][0],
+            "name": name, "sn": serial, "temp": temp}
+
+
+def make_volume(volume_id: str, label: str) -> dict[str, Any]:
+    """Return one volume row as system_info reports it."""
+    return {**make_snapshot()["system_info"]["volumes"][0], "id": volume_id, "label": label}
 
 
 def store_cache(hass_storage: dict, entry: MockConfigEntry) -> None:

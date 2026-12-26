@@ -15,6 +15,7 @@ from wdnas_client.exceptions import InvalidLoginError, RequestFailedError
 
 from custom_components.mycloud.const import (
     CONF_POWER_PROBE_INTERVAL,
+    CONF_SSH_USERNAME,
     DOMAIN,
     INTEGRATION_VERSION,
 )
@@ -146,13 +147,16 @@ async def test_outage_makes_entities_unavailable_and_logs_once(
     await _setup(hass, legacy_entry)
     coordinator = legacy_entry.runtime_data
     caplog.clear()
+    caplog.set_level(logging.INFO)
 
     nas.failure = TimeoutError()
     for _ in range(3):
         await coordinator.async_refresh()
     assert hass.states.get("sensor.test_nas_cpu_usage").state == STATE_UNAVAILABLE
-    errors = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert len(errors) == 1
+    # Logged once, as info: a NAS that is switched off is no fault.
+    messages = [r for r in caplog.records if r.name == "custom_components.mycloud"]
+    assert [r.levelno for r in messages] == [logging.INFO]
+    assert "unavailable" in messages[0].getMessage()
 
     nas.failure = None
     await coordinator.async_refresh()
@@ -165,12 +169,17 @@ async def test_unload_and_options_reload(
     hass: HomeAssistant, nas: FakeNAS, legacy_entry: MockConfigEntry
 ) -> None:
     await _setup(hass, legacy_entry)
-    hass.config_entries.async_update_entry(
-        legacy_entry, options={**legacy_entry.options, "update_interval": 900}
+    first = legacy_entry.runtime_data
+    result = await hass.config_entries.options.async_init(legacy_entry.entry_id)
+    await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_SSH_USERNAME: "probe"}
     )
     await hass.async_block_till_done()
     assert legacy_entry.state is ConfigEntryState.LOADED
-    assert legacy_entry.runtime_data.update_interval.total_seconds() == 900
+    assert legacy_entry.runtime_data is not first
+    # Reloaded once: the old client was closed, one new one was opened.
+    assert nas.calls.count("enter") == 2
+    assert nas.calls.count("exit") == 1
 
     assert await hass.config_entries.async_unload(legacy_entry.entry_id)
     await hass.async_block_till_done()
@@ -187,9 +196,17 @@ async def test_diagnostics_export_no_credentials(
     result = await async_get_config_entry_diagnostics(hass, legacy_entry)
     assert result["integration_version"] == INTEGRATION_VERSION
     assert result["last_api_attempt_status"] == "success"
+    assert result["entry_data"]["Version"] == 5
+    assert result["entry_options"] == {**LEGACY_OPTIONS, "ssh_username": "**REDACTED**"}
+    # Disk names have to stay readable: they must match the configured devices.
+    assert [disk["name"] for disk in result["snapshot"]["system_info"]["disks"]] == ["sda", "sdc"]
+    assert result["snapshot"]["system_version"] == {"firmware": "5.29.102"}
     text = repr(result)
     assert ENTRY_DATA["Password"] not in text
     assert ENTRY_DATA["Username"] not in text
+    assert ENTRY_DATA["Host"] not in text
+    for private in (NAS_SERIAL, "Test NAS", "DISK-sda", "'Volume 1'"):
+        assert private not in text
 
 
 @pytest.mark.parametrize(("stored", "expected"), [(60, 10), (30, 30)])
