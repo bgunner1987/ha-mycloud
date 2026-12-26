@@ -15,18 +15,27 @@ This integration is powered by the [wdnas-client](https://github.com/J-shw/wdnas
 - **Volume Information**: View all volumes size, encryption status and more.
 - **Optional sleep-aware polling**: Check disk power state over SSH before calling the WD API, retaining the last successful sensor values while disks sleep.
 
+### Use cases
+- Get a notification when a disk fails, is no longer healthy or gets too hot.
+- Watch how full the NAS is, and act before it runs out of space.
+- Notice when a volume is not mounted or an encrypted volume is locked after a restart of the NAS.
+- Monitor all of this without keeping the disks awake, and see whether and when they sleep.
+
 ---
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
 ### HACS (Recommended)
-1. Add [bgunner1987/ha-mycloud](https://github.com/bgunner1987/ha-mycloud) as a custom integration repository in HACS and install the latest release (version `1.4.0` or newer). Home Assistant 2026.8 or newer is required.
+1. Add [bgunner1987/ha-mycloud](https://github.com/bgunner1987/ha-mycloud) as a custom integration repository in HACS and install the latest release (version `1.5.0` or newer). Home Assistant 2026.12 or newer is required.
 2. Search for "WD My Cloud" and install the integration.
 3. Restart Home Assistant.
 
 ### Manual
 1. Copy the `custom_components/mycloud` folder into your Home Assistant `custom_components` directory.
 2. Restart Home Assistant.
+
+<!-- ha-marketplace:exclude-end -->
 
 ---
 
@@ -52,20 +61,31 @@ The SSH fields of the same form belong to the optional sleep-aware polling descr
 
 ### Options
 
-All settings except host and credentials can be changed later under **Configure**. Saving reloads the integration.
+The settings of sleep-aware polling can be changed later under **Configure**. Saving reloads the integration.
 
 | Option | Default | Description |
 |---|---|---|
-| **Update interval** | 600 s (minimum 30 s) | How often the WD API is read. In sleep-aware mode, the minimum spacing between full snapshots. |
 | **Enable sleep-aware polling** | off | Check over SSH whether the disks sleep before reading the WD API. |
 | **Disk power probe method** | `hdparm` | `hdparm` or `smartctl (SAT)`; see below. |
-| **Disk power probe interval** | 10 s (minimum 10 s) | How often the SSH probe runs while it succeeds. |
 | **SSH port / username / password** | 22 / `root` / empty | SSH login for the probe. |
 | **Drive devices** | `/dev/sda,/dev/sdc` | Whole-disk paths the probe checks. |
 
+Host, credentials and firmware version are changed under **Reconfigure** in the menu of the entry. The integration checks the new values with one login, which can wake sleeping disks, and refuses a different NAS.
+
+### Data updates
+
+The integration polls the NAS; the NAS does not send anything by itself.
+
+- **Default:** all values are read from the WD API every 10 minutes. Name, serial number and firmware version are read once per start.
+- **Sleep-aware polling:** every 10 seconds one SSH command asks for the power state of the disks, without waking them. The WD API is read once when all disks have woken up, and then every 10 minutes while they stay awake. While they sleep it is never read, not even at startup or after changing options.
+
+These intervals can no longer be changed in the user interface. If an entry still has other values from a version before 1.5.0, they stay in effect. To read the NAS more often, call the action `homeassistant.update_entity` for one of its entities from an automation. In sleep-aware mode this only checks the disks once more; the rules above still decide whether the WD API is read.
+
+New disks and volumes appear with the next update. A disk or volume that is no longer reported becomes unavailable but is kept, because the disk may just have failed. If it is gone for good, open its device and choose **Delete**.
+
 ### Unavailable NAS and re-authentication
 
-If the NAS cannot be read (network error, timeout, HTTP error, failed SSH probe), its entities become unavailable until the next successful read. The outage is logged once and the recovery once. Reading the WD API is limited to 60 seconds per update.
+If the NAS cannot be read (network error, timeout, HTTP error, failed SSH probe), its entities become unavailable until the next successful read. The outage is logged once and the recovery once. If the SSH probe fails three times in a row for a reason you can fix (rejected login, changed host key, missing disk or probe tool), Home Assistant also shows a message under **Settings** > **Repairs**, which disappears after the next successful probe. Reading the WD API is limited to 60 seconds per update.
 
 If the NAS rejects the stored credentials, Home Assistant shows a **Re-authenticate** notice. Enter the new username and password there; the integration checks them against the same NAS and reloads. You do not need to delete and re-add the integration.
 
@@ -80,7 +100,6 @@ Sleep-aware polling is disabled by default, so the integration only uses the WD 
 
 - **Enable sleep-aware polling**: enabled
 - **Disk power probe method**: `hdparm` (compatible default) or `smartctl (SAT)`
-- **Disk power probe interval**: `10` seconds by default and minimum
 - **SSH port**: `22` (default)
 - **SSH username**: use the external login name which actually works in PuTTY
 - **SSH password**: the corresponding SSH password
@@ -105,7 +124,7 @@ On the WD My Cloud EX2 Ultra, the external SSH login name can be `sshd` even tho
 
 The EX2 Ultra can impose a very small session limit on this special `sshd` account. The short-lived SSH lifecycle prevents Home Assistant from permanently occupying a slot, so later PuTTY and WD web-interface logins are not blocked by an idle integration connection. A probe can still fail closed while all available SSH slots are temporarily occupied.
 
-In sleep-aware mode, one internal lightweight loop runs on the separate `power_probe_interval` (default and minimum 10 seconds). Existing entries which stored the former 60-second default are migrated once to 10 seconds; other explicitly configured values are preserved. The `update_interval` (default 600 seconds) remains the legacy polling interval and becomes the minimum spacing for periodic full API snapshots in sleep-aware mode. Each power check opens one short-lived SSH connection and one exec channel; the limits above apply to it. The hdparm method runs `/usr/bin/hdparm -C` for all validated devices; the smartctl method runs one framed SAT power check per validated device within that same channel and records each exit status separately. Output is matched by its exact validated device header rather than by position. Missing, duplicate, unexpected, or ambiguous sections fail the complete probe closed. Connection, command, and cleanup waits are bounded, and no immediate connection retry is made. The connection is closed before returning—even for `unknown`, errors, or cancellation—and no connection remains open during the roughly 2- and 5-second follow-up waits. A lock prevents overlapping checks.
+In sleep-aware mode, one internal lightweight loop runs on the separate `power_probe_interval` (10 seconds). Existing entries which stored the former 60-second default are migrated once to 10 seconds; other values stored by older versions are preserved. The `update_interval` (600 seconds) remains the legacy polling interval and becomes the minimum spacing for periodic full API snapshots in sleep-aware mode. Each power check opens one short-lived SSH connection and one exec channel; the limits above apply to it. The hdparm method runs `/usr/bin/hdparm -C` for all validated devices; the smartctl method runs one framed SAT power check per validated device within that same channel and records each exit status separately. Output is matched by its exact validated device header rather than by position. Missing, duplicate, unexpected, or ambiguous sections fail the complete probe closed. Connection, command, and cleanup waits are bounded, and no immediate connection retry is made. The connection is closed before returning—even for `unknown`, errors, or cancellation—and no connection remains open during the roughly 2- and 5-second follow-up waits. A lock prevents overlapping checks.
 
 When no drive reports `standby` but at least one reports `unknown`, bounded follow-ups occur about 2 and 5 seconds after the initial check. They stop immediately on any `standby` result or once every drive is safely `active/idle`. The WD API is contacted only when **every** configured drive reports `active/idle`:
 
@@ -124,17 +143,29 @@ After a successful full refresh, the four WD API results are saved in Home Assis
 
 The 10-second loop does not publish a new coordinator snapshot for an unchanged successful result and does not rewrite the cache; it only refreshes the entity attributes. It publishes a snapshot for a relevant power/diagnostic transition, failure-count change, or full API snapshot. Home Assistant registers this permanent loop as a Config Entry background task, so it does not delay bootstrap and is automatically cancelled with the entry lifecycle. Every permitted complete sleep-aware snapshot uses a fresh, short-lived `wdnas-client` and closes its local `aiohttp` session immediately afterward. The client library exposes no documented OS 5 server-side logout operation, so the integration does not invent or call an undocumented endpoint; any server-side session lifetime remains NAS-controlled. Legacy mode retains its established client lifecycle. The owned loop and all SSH/HTTP resources are cancelled or closed on integration unload.
 
-On the first setup there is no snapshot to retain. Setup then does no NAS I/O: only the **My Cloud Power Probe** sensor is created, and the NAS entities appear after the first full snapshot, which is read as soon as all configured disks are awake. The integration never wakes the disks by itself.
+On the first setup there is no snapshot to retain. Setup then does no NAS I/O: only the **Power probe** sensor is created, and the NAS entities appear after the first full snapshot, which is read as soon as all configured disks are awake. The integration never wakes the disks by itself.
 
-Physical disk entities in sleep-aware mode match API names exactly to the basename of validated device paths: `sda` to `/dev/sda`, `sdc` to `/dev/sdc`. API and configuration order do not matter. Unconfigured or orphan API rows such as `sdb` are skipped for all physical disk sensors. Existing registry entries for orphan disks may remain unavailable after upgrading; they are not automatically deleted. SSH commands use only the independently validated configured paths, never API names.
+Physical disk entities in sleep-aware mode match API names exactly to the basename of validated device paths: `sda` to `/dev/sda`, `sdc` to `/dev/sdc`. API and configuration order do not matter. Unconfigured or orphan API rows such as `sdb` are skipped for all physical disk sensors. Existing devices of orphan disks may remain unavailable after upgrading; they are not automatically deleted, but you can delete them on their device page. SSH commands use only the independently validated configured paths, never API names.
 
 The first successful SSH connection uses trust on first use (TOFU): Home Assistant stores the server's SHA-256 host-key fingerprint and requires the same key on later connections. If the NAS host key legitimately changes, verify the new key independently and re-create the integration to establish a new trust record.
 
 AsyncSSH receives an explicit empty known-hosts object, not empty bytes or `None`. This prevents fallback to ambient `~/.ssh/known_hosts` while keeping the integration's TOFU/pin-verification callback mandatory.
 
+## Troubleshooting
+
+| Symptom | What to do |
+|---|---|
+| "Unable to connect to the server" during setup | Check the host (without `http://`) and that Home Assistant can reach the web interface of the NAS. |
+| "Username/Password is wrong" although both are right | Use an admin account. Sign out of the web interface of the NAS: the account can only be active in one place at a time. |
+| Setup works, but only the **Power probe** sensor appears | Normal with sleep-aware polling while the disks sleep. Wake them once, for example by opening a file on the NAS. |
+| All entities are unavailable | Look at the **Power probe** sensor (see below) and under **Settings** > **Repairs**. Without sleep-aware polling, look at the log. |
+| The disks rarely sleep | See [Disks rarely sleep](#disks-rarely-sleep). |
+
+For a bug report, attach the file from **Download diagnostics** in the menu of the entry.
+
 ### Diagnosing unavailable entities
 
-If the NAS entities stay unavailable, inspect the **My Cloud Power Probe** sensor in **Developer Tools > States**. Sleep-aware mode creates this diagnostic sensor even before the first API snapshot, and it stays available while the NAS entities are unavailable. Its identity is scoped to the config entry. The integration's **Download diagnostics** command exports the same safe runtime fields without passwords, account names, host addresses, keys, or raw SSH output. The [troubleshooting guide written for version 1.3.12](docs/sleep-aware-v1.3.12.md) describes option reload verification, the complete command protocol, and a standalone real-SSH diagnostic.
+If the NAS entities stay unavailable, inspect the **Power probe** sensor (`sensor.my_cloud_power_probe` in entries created before version 1.5.0) in **Developer Tools > States**. Sleep-aware mode creates this diagnostic sensor even before the first API snapshot, and it stays available while the NAS entities are unavailable. Its identity is scoped to the config entry. The integration's **Download diagnostics** command exports the same safe runtime fields, the settings and the last snapshot, without passwords, account names, host addresses, serial numbers, keys, or raw SSH output. The [troubleshooting guide written for version 1.3.12](docs/sleep-aware-v1.3.12.md) describes option reload verification, the complete command protocol, and a standalone real-SSH diagnostic.
 
 Its attributes include `integration_version`, `next_power_probe_delay_seconds`, `configured_power_probe_method`, `effective_power_probe_method`, `checked_devices`, `device_probe_results` (state and individual exit status), `ssh_command_exit_status`, `probe_loop_status`, `probe_loop_running`, `api_poll_decision`, `polling_block_reason`, `api_stage`, `api_interval_remaining_seconds`, and `next_periodic_api_poll_at`. Probe failures distinguish `device_missing` and `program_missing` from transport, command, and format failures.
 
@@ -157,7 +188,7 @@ Its attributes include `integration_version`, `next_power_probe_delay_seconds`, 
 
 Failure categories are `authentication_failed`, `host_key_mismatch`, `algorithm_negotiation_failed`, `connection_failed`, `command_failed`, `timeout`, and `parse_failed`. Nonzero command exits and malformed hdparm/smartctl responses produce explicit diagnostics; a valid explicit `unknown` response is not a parser error. Partial results on a failed probe are discarded and every configured drive is reported unknown.
 
-The first two consecutive command-stage timeouts are logged at debug level; the third is promoted to one warning and identical later repetitions are suppressed. Other failures and each changed safe cause emit one concise warning containing only allowlisted diagnostics, without an exception traceback. Recovery is logged once, and a later failure begins a new phase. Authentication and host-key failures remain distinguishable. Raw exception messages, server output/algorithm lists, usernames, passwords, host-key contents, fingerprints, and original traceback frames/locals are **not** sent to logging handlers. Changing only sensitive free text does not cause another log entry.
+The first two consecutive command-stage timeouts are logged at debug level; the third is promoted to one warning and identical later repetitions are suppressed. Other failures and each changed safe cause emit one concise message containing only allowlisted diagnostics, without an exception traceback: as info when the NAS cannot be reached at all, otherwise as a warning. Recovery is logged once, and a later failure begins a new phase. Authentication and host-key failures remain distinguishable. Raw exception messages, server output/algorithm lists, usernames, passwords, host-key contents, fingerprints, and original traceback frames/locals are **not** sent to logging handlers. Changing only sensitive free text does not cause another log entry.
 
 These diagnostics are runtime-only and are not saved in the persistent NAS cache. They are also recorded and logged if no cache exists. No legacy SSH algorithms are enabled. An SSH/probe failure always blocks WD API access; unlike an observed standby state, a transient error or `unknown` does not immediately rearm the current wake phase.
 
@@ -168,7 +199,7 @@ The same attributes expose the complete-snapshot lifecycle:
 - `last_api_error_type`: safe category such as `authentication_failed`, `timeout`, `connection_failed`, `invalid_response`, or `api_error`.
 - `last_api_error`: fixed-vocabulary safe summary, cleared after the next successful snapshot.
 
-The first API failure and each changed safe cause produces one warning. Identical consecutive causes are deduplicated. Raw response bodies, passwords, tokens, cookies, headers, and original exception messages are neither placed in attributes nor passed to log handlers.
+The first API failure and each changed safe cause produces one log entry: as info when the NAS cannot be reached, otherwise as a warning. Identical consecutive causes are deduplicated. Raw response bodies, passwords, tokens, cookies, headers, and original exception messages are neither placed in attributes nor passed to log handlers.
 
 ### Disks rarely sleep
 
@@ -202,14 +233,16 @@ The script only reads, changes no setting and keeps its notes in RAM. The report
 There are two test suites, both for Python 3.14:
 
 - `tests/` covers the coordinator, the SSH probe and the sensors with Home Assistant stubbed out. It includes real AsyncSSH handshakes against local servers, among them one with the key exchange set of an old OpenSSH 5 server.
-- `tests_ha/` runs setup, unload, reauth, config and options flows, diagnostics and the sleep-aware loop in a real Home Assistant through `pytest-homeassistant-custom-component`.
+- `tests_ha/` runs setup, unload, upgrades, all config and options flows, new and removed disks, repairs, diagnostics and the sleep-aware loop in a real Home Assistant through `pytest-homeassistant`.
 
 ```bash
 pip install -r requirements-test.txt
-python -m pytest -p no:homeassistant tests --cov=custom_components.mycloud
-python -m pytest tests_ha --cov=custom_components.mycloud --cov-append --cov-fail-under=95
+python -m pytest -p no:pytest_homeassistant tests --cov=custom_components.mycloud
+python -m pytest -p no:respx tests_ha --cov=custom_components.mycloud --cov-append --cov-fail-under=95
 python -m ruff check .
 ```
+
+`-p no:respx` keeps that plugin from importing `httpx` before Home Assistant, which stops the start of the tests.
 
 GitHub Actions runs both suites, Ruff, HACS validation and Hassfest.
 
@@ -234,23 +267,102 @@ If your model isn't on the list, or if you have a different firmware version, I'
 
 ## Entities
 
-This integration provides the following entities. Entity IDs start with the name of the NAS (here `wd_my_cloud`); `[disk_name]` and `[volume_name]` are replaced by the names found on your device. The on/off entities are in the `sensor` domain.
+The NAS, each disk and each volume are separate devices. Entity IDs start with the name of the NAS (here `wd_my_cloud`); `[disk_name]` is the name on the NAS such as `sda`, `[volume_name]` the label of the volume. They were built from these names when the entity was created and do not change later. With another system language, new entities get translated names and entity IDs.
 
 ### Sensors
-* **CPU Usage**: `sensor.wd_my_cloud_cpu_usage`
-* **Memory Usage**: `sensor.wd_my_cloud_memory_usage`
-* **Total Storage**: `sensor.wd_my_cloud_total_storage`
-* **Used Storage**: `sensor.wd_my_cloud_used_storage`
-* **Unused Storage**: `sensor.wd_my_cloud_unused_storage`
-* **Disk Temperature**: `sensor.wd_my_cloud_disk_[disk_name]_temperature`
-* **Disk Size**: `sensor.wd_my_cloud_disk_[disk_name]_size`
-* **Volume Size**: `sensor.wd_my_cloud_volume_[volume_name]_size`
+
+| Entity | Entity ID | Meaning |
+|---|---|---|
+| **CPU Usage** | `sensor.wd_my_cloud_cpu_usage` | CPU load in % |
+| **Memory Usage** | `sensor.wd_my_cloud_memory_usage` | Used memory in % |
+| **Total Storage** | `sensor.wd_my_cloud_total_storage` | Storage space of the NAS |
+| **Used Storage** | `sensor.wd_my_cloud_used_storage` | Used storage space |
+| **Unused Storage** | `sensor.wd_my_cloud_unused_storage` | Free storage space |
+| **Disk Temperature** | `sensor.wd_my_cloud_disk_[disk_name]_temperature` | Temperature of the disk |
+| **Disk Size** | `sensor.wd_my_cloud_disk_[disk_name]_size` | Size of the disk |
+| **Volume Size** | `sensor.wd_my_cloud_[volume_name]_size` | Size of the volume |
 
 ### On/off sensors
-* **Disk Healthy**: `sensor.wd_my_cloud_disk_[disk_name]_healthy`
-* **Disk Sleeping**: `sensor.wd_my_cloud_disk_[disk_name]_sleeping`
-* **Disk Failed**: `sensor.wd_my_cloud_disk_[disk_name]_failed`
-* **Disk Over Temperature**: `sensor.wd_my_cloud_disk_[disk_name]_over_temperature`
-* **Volume Mounted**: `sensor.wd_my_cloud_volume_[volume_name]_mounted`
-* **Volume Unlocked**: `sensor.wd_my_cloud_volume_[volume_name]_unlocked`
-* **Volume Encrypted**: `sensor.wd_my_cloud_volume_[volume_name]_encrypted`
+
+These entities are in the `sensor` domain, not `binary_sensor`, so that existing entity IDs and their history remain. Their state is `on` or `off`; the user interface shows it as **Yes** or **No**.
+
+| Entity | Entity ID | `on` means |
+|---|---|---|
+| **Disk Healthy** | `sensor.wd_my_cloud_disk_[disk_name]_healthy` | The NAS considers the disk healthy |
+| **Disk Failed** | `sensor.wd_my_cloud_disk_[disk_name]_failed` | The disk has failed |
+| **Disk Over Temperature** | `sensor.wd_my_cloud_disk_[disk_name]_over_temperature` | The disk is too hot |
+| **Disk Sleeping** | `sensor.wd_my_cloud_disk_[disk_name]_sleeping` | The disk is in standby |
+| **Volume Mounted** | `sensor.wd_my_cloud_[volume_name]_mounted` | The volume is mounted |
+| **Volume Unlocked** | `sensor.wd_my_cloud_[volume_name]_unlocked` | The volume is unlocked |
+| **Volume Encrypted** | `sensor.wd_my_cloud_[volume_name]_encrypted` | The volume is encrypted |
+
+### Power probe
+
+Only with sleep-aware polling: the **Power probe** sensor shows what the last check led to. Its attributes are described under [Diagnosing unavailable entities](#diagnosing-unavailable-entities).
+
+| State | Meaning |
+|---|---|
+| `not_checked` | No check has finished since the start |
+| `standby` / `mixed` | All / some disks sleep; the WD API is not read |
+| `unknown` | The state of a disk could not be determined; the WD API is not read |
+| `wake_phase` / `interval_due` | The WD API is being read because the disks woke up / the interval is due |
+| `snapshot_updated` | The WD API was read successfully |
+| `interval_wait` | All disks are awake, the values are still recent |
+| `probe_error` / `api_failed` | The SSH check / reading the WD API failed |
+
+The attributes of the other entities are not recorded in the history, because some change every few seconds; those of this sensor are.
+
+### Actions
+
+The integration provides no actions of its own.
+
+## Automation examples
+
+Report a disk problem:
+
+```yaml
+alias: NAS disk problem
+triggers:
+  - trigger: state
+    entity_id:
+      - sensor.wd_my_cloud_disk_sda_failed
+      - sensor.wd_my_cloud_disk_sda_over_temperature
+    from: "off"
+    to: "on"
+  - trigger: state
+    entity_id: sensor.wd_my_cloud_disk_sda_healthy
+    from: "on"
+    to: "off"
+actions:
+  - action: notify.send_message
+    target:
+      entity_id: notify.my_phone
+    data:
+      message: "{{ trigger.to_state.name }}: {{ trigger.to_state.state }}"
+```
+
+Warn when less than half a terabyte is free. The unit is the one shown for the sensor, terabytes unless you changed it:
+
+```yaml
+alias: NAS almost full
+triggers:
+  - trigger: numeric_state
+    entity_id: sensor.wd_my_cloud_unused_storage
+    below: 0.5
+actions:
+  - action: notify.send_message
+    target:
+      entity_id: notify.my_phone
+    data:
+      message: "Only {{ states('sensor.wd_my_cloud_unused_storage', with_unit=True) }} left on the NAS."
+```
+
+## Known limitations
+
+- The integration only reads. It cannot restart the NAS, wake or spin down disks, or manage shares and users.
+- The admin account can only be active in one place at a time, either in the web interface of the NAS or in this integration.
+- The NAS is not found automatically; enter its address by hand.
+- With sleep-aware polling, all values except the disk power state are as old as the last time the disks were awake (attribute `last_successful_update`).
+- A wake phase shorter than about 10 seconds can be missed.
+- Sleep-aware polling needs SSH access and `hdparm` or `smartctl` on the NAS.
+- A volume device has no serial number of its own: the NAS only numbers its volumes.

@@ -82,8 +82,8 @@ rules:
   entity-disabled-by-default:
     status: exempt
     comment: >
-      There are no noisy or rarely used entities: every value belongs to the
-      state of the NAS, a disk or a volume, and changes at most once per poll.
+      There are no noisy or rarely used entities: each one shows a property of
+      the NAS, a disk or a volume, or why the other entities are not updated.
   entity-translations: done
   exception-translations: done
   icon-translations: done
