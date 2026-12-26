@@ -1,13 +1,12 @@
 """Exercise coordinator diagnostics, available system entities and log suppression."""
 
+from datetime import UTC, datetime, timedelta
+from itertools import count
 import json
 import logging
-from datetime import datetime, timedelta, timezone
-from itertools import count
 
 import asyncssh
 import pytest
-from homeassistant.helpers.update_coordinator import UpdateFailed
 from test_coordinator import (
     ALL_ACTIVE,
     BLOCKED_STATES,
@@ -28,6 +27,7 @@ from custom_components.mycloud.sensor import (
     MyCloudDiskSleepSensor,
     MyCloudMemorySensor,
 )
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 
 class ErrorProbe(FakeProbe):
@@ -244,7 +244,7 @@ async def test_conclusive_state_then_unknown_keeps_per_drive_display(
     confirmed_state, expected_is_on, monkeypatch
 ):
     ticks = count()
-    base = datetime(2026, 9, 6, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 6, tzinfo=UTC)
     monkeypatch.setattr(
         "custom_components.mycloud.coordinator._utc_now",
         lambda: (base + timedelta(seconds=next(ticks))).isoformat(),
@@ -448,7 +448,7 @@ async def test_probe_error_after_restart_keeps_api_cache_but_no_power_state():
 @pytest.mark.asyncio
 async def test_changed_cause_logs_once_and_recovery_rearms_logging(caplog, monkeypatch):
     ticks = count()
-    base = datetime(2026, 9, 4, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 4, tzinfo=UTC)
     monkeypatch.setattr(
         "custom_components.mycloud.coordinator._utc_now",
         lambda: (base + timedelta(seconds=60 * next(ticks))).isoformat(),

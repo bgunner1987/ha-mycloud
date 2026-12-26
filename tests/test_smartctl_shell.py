@@ -6,16 +6,15 @@ are production code. No test accesses a real block device.
 """
 
 import asyncio
+from datetime import timedelta
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
-from datetime import timedelta
-from pathlib import Path
 
 import asyncssh
 import pytest
-from homeassistant.helpers.update_coordinator import UpdateFailed
 from test_coordinator import FakeAPI, make_coordinator
 from test_power_probe import LocalSSHServer
 
@@ -30,6 +29,7 @@ from custom_components.mycloud.power_probe import (
     parse_smartctl_states,
 )
 from custom_components.mycloud.probe_diagnostics import describe_probe_error
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 DEVICES = ("/dev/sda", "/dev/sdb")
 FIXTURES = json.loads((Path(__file__).parent / "fixtures/smartctl_sat.json").read_text())

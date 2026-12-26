@@ -13,8 +13,6 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.mycloud.const import (
@@ -39,6 +37,8 @@ from custom_components.mycloud.power_probe import (
     POWER_STANDBY,
     SSHPowerStateClient,
 )
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
 NAS_SERIAL = "WD-TEST-NAS"
 ENTRY_DATA = {HOST: "192.0.2.10", USERNAME: "admin", PASSWORD: "test-password", VERSION: 5}

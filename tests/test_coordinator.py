@@ -3,20 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+import logging
 from types import SimpleNamespace
 
 import pytest
-from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.mycloud import coordinator as coordinator_module
-from custom_components.mycloud.coordinator import (
-
-    MyCloudDataUpdateCoordinator,
-)
+from custom_components.mycloud.coordinator import MyCloudDataUpdateCoordinator
 from custom_components.mycloud.power_probe import (
     POWER_ACTIVE,
     POWER_STANDBY,
@@ -24,6 +19,8 @@ from custom_components.mycloud.power_probe import (
     PowerProbeError,
 )
 from custom_components.mycloud.sensor import MyCloudDiskTempSensor
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 SAMPLE_DATA = {
     "system_info": {
@@ -647,7 +644,7 @@ async def test_fast_probe_observes_short_phases_and_refreshes_values_and_timesta
     would be observed. No sleeps, mocked coordinator, or timing heuristics.
     """
     clock = {"seconds": 0}
-    base_time = datetime(2026, 9, 4, tzinfo=timezone.utc)
+    base_time = datetime(2026, 9, 4, tzinfo=UTC)
     monkeypatch.setattr(
         coordinator_module, "_utc_now",
         lambda: (base_time + timedelta(seconds=clock["seconds"])).isoformat(),

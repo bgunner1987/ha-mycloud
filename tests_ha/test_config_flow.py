@@ -8,9 +8,6 @@ from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import pytest
-from homeassistant.config_entries import SOURCE_USER
-from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from pytest_homeassistant.common import MockConfigEntry
 from wdnas_client.exceptions import InvalidLoginError, RequestFailedError
 
@@ -29,8 +26,18 @@ from custom_components.mycloud.const import (
     USERNAME,
     VERSION,
 )
+from homeassistant.config_entries import SOURCE_USER
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 
-from .conftest import ENTRY_DATA, LEGACY_OPTIONS, NAS_SERIAL, FakeNAS, FakeProbe
+from .conftest import (
+    ENTRY_DATA,
+    LEGACY_OPTIONS,
+    NAS_SERIAL,
+    FakeNAS,
+    FakeProbe,
+    LoopClock,
+)
 
 USER_INPUT = {HOST: " 192.0.2.10 ", USERNAME: "admin", PASSWORD: "test-password", VERSION: 5}
 
@@ -196,7 +203,8 @@ async def test_reauth_refuses_a_different_nas(
 
 
 async def test_options_flow_saves_and_normalizes_drive_devices(
-    hass: HomeAssistant, nas: FakeNAS, probe: FakeProbe, legacy_entry: MockConfigEntry
+    hass: HomeAssistant, nas: FakeNAS, probe: FakeProbe, clock: LoopClock,
+    legacy_entry: MockConfigEntry,
 ) -> None:
     result = await hass.config_entries.options.async_init(legacy_entry.entry_id)
     assert result["type"] is FlowResultType.FORM
@@ -215,6 +223,7 @@ async def test_options_flow_saves_and_normalizes_drive_devices(
             CONF_DRIVE_DEVICES: " /dev/sda, /dev/sdb ",
         },
     )
+    await clock.wait_for_sleep()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert legacy_entry.options == {
         **LEGACY_OPTIONS,

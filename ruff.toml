@@ -1,0 +1,12 @@
+# The import order and exceptions of Home Assistant core, for `ruff check .`
+target-version = "py314"
+
+[lint]
+# Home Assistant declares entity attributes such as _attr_options as class attributes.
+extend-ignore = ["RUF012"]
+
+[lint.isort]
+combine-as-imports = true
+force-sort-within-sections = true
+known-first-party = ["homeassistant"]
+split-on-trailing-comma = false

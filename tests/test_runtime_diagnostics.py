@@ -7,9 +7,7 @@ from pathlib import Path
 import pytest
 from test_coordinator import FakeAPI, FakeProbe, make_coordinator
 
-from custom_components.mycloud.const import (
-    INTEGRATION_VERSION,
-)
+from custom_components.mycloud.const import INTEGRATION_VERSION
 from custom_components.mycloud.power_probe import POWER_ACTIVE
 
 

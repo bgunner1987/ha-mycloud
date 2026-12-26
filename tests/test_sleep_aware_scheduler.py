@@ -1,15 +1,17 @@
 """Regression tests for bounded probes, wake phases and quiet HA updates."""
 
 import asyncio
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 import inspect
 import logging
-from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 
+import aiohttp
 import pytest
 from test_coordinator import SAMPLE_DATA, FakeAPI, FakeStore
 
 from custom_components.mycloud import coordinator as coordinator_module
+from custom_components.mycloud.api_diagnostics import describe_api_error
 from custom_components.mycloud.coordinator import MyCloudDataUpdateCoordinator
 from custom_components.mycloud.power_probe import (
     POWER_ACTIVE,
@@ -240,7 +242,7 @@ async def test_definite_standby_rearms_exactly_one_immediate_poll():
 @pytest.mark.asyncio
 async def test_unknown_only_sleep_can_refresh_when_interval_is_due(monkeypatch):
     clock = {"seconds": 0}
-    base = datetime(2026, 9, 5, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 5, tzinfo=UTC)
     monkeypatch.setattr(
         coordinator_module,
         "_utc_now",
@@ -265,7 +267,7 @@ async def test_unknown_only_sleep_can_refresh_when_interval_is_due(monkeypatch):
 @pytest.mark.asyncio
 async def test_interval_is_a_minimum_and_continuous_active_cannot_flood(monkeypatch):
     clock = {"seconds": 0}
-    base = datetime(2026, 9, 5, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 5, tzinfo=UTC)
     monkeypatch.setattr(
         coordinator_module,
         "_utc_now",
@@ -337,7 +339,7 @@ async def test_relevant_power_transition_notifies_once_without_cache_write():
 @pytest.mark.asyncio
 async def test_background_api_failure_keeps_cache_and_cannot_retry_quickly(monkeypatch):
     clock = {"seconds": 0}
-    base = datetime(2026, 9, 5, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 5, tzinfo=UTC)
     monkeypatch.setattr(
         coordinator_module,
         "_utc_now",
@@ -512,3 +514,11 @@ async def test_reload_replaces_old_loop_with_exactly_one_new_background_task():
     assert hass.normal_create_calls == 0
 
     await second.async_shutdown()
+
+
+def test_connection_closed_by_the_nas_counts_as_unreachable():
+    """aiohttp reports it as an error which is no OSError."""
+    failure = describe_api_error(aiohttp.ServerDisconnectedError())
+    assert failure.error_type == "connection_failed"
+    assert failure.unreachable
+    assert not describe_api_error(RuntimeError()).unreachable

@@ -5,11 +5,6 @@ from __future__ import annotations
 import logging
 
 import pytest
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
-from homeassistant.const import STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
 from wdnas_client.exceptions import InvalidLoginError, RequestFailedError
 
@@ -20,6 +15,10 @@ from custom_components.mycloud.const import (
     INTEGRATION_VERSION,
 )
 from custom_components.mycloud.diagnostics import async_get_config_entry_diagnostics
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
+from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .conftest import ENTRY_DATA, LEGACY_OPTIONS, NAS_SERIAL, FakeNAS
 
