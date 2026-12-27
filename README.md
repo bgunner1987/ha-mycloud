@@ -188,7 +188,9 @@ sh /tmp/check.sh 480 hintergrund
 cat /tmp/mycloud_sleep_report.txt
 ```
 
-The script only reads, changes no setting and keeps its notes in RAM. The report contains no passwords, file names or public IP addresses, but it does list local IP addresses, running programs and scheduled jobs.
+If the report shows accesses without naming a program, run `tools/nas_who_wakes.sh` the same way (as root). It runs for 65 minutes in the background, uses the kernel's own access log and names the program and the changed file for every access. For that time it switches on `vm.block_dump` and then restores the old value. This report can contain file names.
+
+`nas_sleep_check.sh` only reads, changes no setting and keeps its notes in RAM. The report contains no passwords, file names or public IP addresses, but it does list local IP addresses, running programs and scheduled jobs.
 
 > [!WARNING]
 > SSH credentials grant powerful access, especially when using `root`. Home Assistant stores the configured password, and backups may contain it. Use a dedicated/restricted SSH account where the NAS supports one, protect Home Assistant and its backups, and never reuse this password elsewhere.
