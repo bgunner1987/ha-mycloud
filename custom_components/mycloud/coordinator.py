@@ -1,18 +1,24 @@
 """Update coordination and persistent caching for My Cloud."""
 
-from __future__ import annotations
-
 import asyncio
-import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
-from typing import Any
+from datetime import UTC, datetime, timedelta
+import logging
+from typing import Any, override
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import (
+    DataUpdateCoordinator,
+    UpdateFailed,
+    UpdateFailedUnreachable,
+)
+from homeassistant.util import dt as dt_util
 
 from .api_diagnostics import (
     APIFailure,
@@ -23,33 +29,36 @@ from .api_diagnostics import (
 from .const import (
     API_TIMEOUT,
     DEFAULT_POWER_PROBE_INTERVAL,
+    DOMAIN,
     INTEGRATION_VERSION,
     MAX_POWER_PROBE_BACKOFF,
+    PROBE_ISSUE_THRESHOLD,
     PROBE_METHOD_HDPARM,
     PROBE_METHOD_SMARTCTL_SAT,
 )
-from .power_probe import (
-    POWER_ACTIVE,
-    POWER_STANDBY,
-    POWER_UNKNOWN,
+from .power_probe import POWER_ACTIVE, POWER_STANDBY, POWER_UNKNOWN, SSHPowerStateClient
+from .probe_diagnostics import (
     PowerProbeError,
-    SSHPowerStateClient,
-)
-from .probe_diagnostics import ProbeFailure, describe_probe_error, log_probe_failure
-
-FIRST_SETUP_MESSAGE = (
-    "Sleep-aware polling found sleeping or unknown disks and no cached data. "
-    "Wake the NAS disks once to complete the first setup; no WD API request was sent."
+    ProbeFailure,
+    describe_probe_error,
+    log_probe_failure,
 )
 
 _API_KEYS = ("system_info", "system_status", "device_info", "system_version")
 _KNOWN_POWER_STATES = (POWER_ACTIVE, POWER_STANDBY)
+# Probe failures only the user can fix, and the repair issue that explains how.
+_PROBE_ISSUES = {
+    "authentication_failed": "ssh_authentication_failed",
+    "host_key_mismatch": "ssh_host_key_mismatch",
+    "device_missing": "ssh_drive_device_missing",
+    "program_missing": "ssh_probe_program_missing",
+}
 # Delays are relative: follow-ups occur about 2 and 5 seconds after the first.
 _DEFAULT_PROBE_RETRY_DELAYS = (2.0, 3.0)
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return dt_util.utcnow().isoformat()
 
 
 def _is_http_403(err: Exception) -> bool:
@@ -65,32 +74,42 @@ def _parse_timestamp(value: str | None) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 type MyCloudConfigEntry = ConfigEntry[MyCloudDataUpdateCoordinator]
 
 
+def probe_issue_id(entry: MyCloudConfigEntry) -> str:
+    """Return the id of the one repair issue an entry can have."""
+    return f"ssh_power_probe_{entry.entry_id}"
+
+
 class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Run lightweight power probes and gate complete WD API snapshots."""
 
+    config_entry: MyCloudConfigEntry | None
+
     def __init__(
         self,
-        hass,
+        hass: HomeAssistant,
         logger: logging.Logger,
-        api_client,
-        store,
+        api_client: Any,
+        store: Store[dict[str, Any]],
         update_interval: timedelta,
-        config_entry=None,
+        config_entry: MyCloudConfigEntry | None = None,
         cached_envelope: dict[str, Any] | None = None,
         power_client: SSHPowerStateClient | None = None,
-        power_probe_interval: timedelta = timedelta(seconds=DEFAULT_POWER_PROBE_INTERVAL),
+        power_probe_interval: timedelta = timedelta(
+            seconds=DEFAULT_POWER_PROBE_INTERVAL
+        ),
         *,
         api_client_factory: Callable[[], Any] | None = None,
         probe_retry_delays: tuple[float, ...] = _DEFAULT_PROBE_RETRY_DELAYS,
         sleep_func: Callable[[float], Awaitable[None]] | None = None,
         configured_probe_method: str | None = None,
     ) -> None:
+        """Take over the stored snapshot; no I/O happens here."""
         # Sleep-aware timing is owned by one lightweight background loop. Passing
         # None prevents DataUpdateCoordinator from independently scheduling a
         # second, overlapping probe/update cycle.
@@ -114,10 +133,10 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._persisted_fingerprint = envelope.get("ssh_host_key")
         self._api_client = api_client
         self._api_client_factory = api_client_factory
-        self._active_api_client = None
-        self._config_entry = config_entry
+        self._active_api_client: Any = None
         self._integration_logger = logger
         self._api_started = False
+        self._static_data_read = False
         self._store = store
         self._api_update_interval = update_interval
         self._power_probe_interval = power_probe_interval
@@ -137,7 +156,8 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.power_probe_error_duration_seconds: float | None = None
         self.power_probe_type: str | None = (
             getattr(power_client, "probe_type", "hdparm_power_state")
-            if power_client else None
+            if power_client
+            else None
         )
         self.last_power_probe_error: str | None = None
         self.consecutive_probe_failures = 0
@@ -151,7 +171,7 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.last_api_error: str | None = None
         self._last_logged_api_failure: APIFailure | None = None
         self._cycle_lock = asyncio.Lock()
-        self._probe_task: asyncio.Task | None = None
+        self._probe_task: asyncio.Task[None] | None = None
         self._closed = False
         self._configured_probe_method = configured_probe_method
         self._probe_loop_status = "not_started" if power_client else "disabled"
@@ -171,14 +191,16 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         effective = getattr(client, "probe_method", None)
         configured = self._configured_probe_method
         references = [
-            parsed for value in (self._last_full_update, self._last_api_attempt_at)
+            parsed
+            for value in (self._last_full_update, self._last_api_attempt_at)
             if (parsed := _parse_timestamp(value)) is not None
         ]
         next_api = max(references) + self._api_update_interval if references else None
         observed = _parse_timestamp(self.last_power_check)
         remaining = (
             max(0, round((next_api - observed).total_seconds(), 1))
-            if next_api is not None and observed is not None else 0
+            if next_api is not None and observed is not None
+            else 0
         )
         block_reason = None
         if self._api_poll_decision == "probe_error":
@@ -186,18 +208,27 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif self._api_poll_decision == "api_failed":
             block_reason = self.last_api_error_type
         elif self._api_poll_decision in {
-            "not_checked", "unknown", "mixed", "standby", "interval_wait"
+            "not_checked",
+            "unknown",
+            "mixed",
+            "standby",
+            "interval_wait",
         }:
             block_reason = self._api_poll_decision
         return {
             "integration_version": INTEGRATION_VERSION,
-            "configured_power_probe_method": configured if configured in methods else None,
+            "configured_power_probe_method": configured
+            if configured in methods
+            else None,
             "effective_power_probe_method": effective if effective in methods else None,
             "checked_devices": list(self.drive_devices),
             "device_probe_results": deepcopy(getattr(client, "device_diagnostics", {})),
-            "ssh_command_exit_status": getattr(client, "last_command_exit_status", None),
+            "ssh_command_exit_status": getattr(
+                client, "last_command_exit_status", None
+            ),
             "probe_loop_status": self._probe_loop_status,
-            "probe_loop_running": self._probe_task is not None and not self._probe_task.done(),
+            "probe_loop_running": self._probe_task is not None
+            and not self._probe_task.done(),
             "power_probe_interval_seconds": self._power_probe_interval.total_seconds(),
             "next_power_probe_delay_seconds": self.next_probe_delay,
             "api_update_interval_seconds": self._api_update_interval.total_seconds(),
@@ -222,9 +253,7 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "consecutive_command_timeouts": self.consecutive_command_timeouts,
             "power_states": dict(self.power_states),
             "raw_power_states": dict(self.power_states),
-            "last_confirmed_power_states": dict(
-                self._last_confirmed_power_states
-            ),
+            "last_confirmed_power_states": dict(self._last_confirmed_power_states),
             "power_state_stale": self.power_state_stale,
             "power_probe_status": self.power_probe_status,
             "power_probe_error_type": self.power_probe_error_type,
@@ -328,12 +357,67 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         failures = min(self.consecutive_probe_failures, 16)
         if not failures:
             return interval
-        return min(interval * 2**failures, max(interval, MAX_POWER_PROBE_BACKOFF))
+        return min(
+            interval * float(2**failures), max(interval, MAX_POWER_PROBE_BACKOFF)
+        )
 
     @property
-    def power_probe_task(self) -> asyncio.Task | None:
+    def power_probe_task(self) -> asyncio.Task[None] | None:
         """Expose the owned task for lifecycle tests."""
         return self._probe_task
+
+    @property
+    def snapshot(self) -> dict[str, Any] | None:
+        """Return the four WD API results as last read, without diagnostics."""
+        return self._cached_data
+
+    @property
+    def disks(self) -> list[dict[str, Any]]:
+        """Return the reported disks that get entities.
+
+        In sleep-aware mode only disks with a configured device path count: the
+        power state of any other row, such as an orphan "sdb", is never checked.
+        """
+        if self._cached_data is None:
+            return []
+        disks: list[dict[str, Any]] = self._cached_data["system_info"]["disks"]
+        if self.power_client is None:
+            return disks
+        return [disk for disk in disks if self.drive_device_of(disk) is not None]
+
+    @property
+    def volumes(self) -> list[dict[str, Any]]:
+        """Return the reported volumes."""
+        if self._cached_data is None:
+            return []
+        volumes: list[dict[str, Any]] = self._cached_data["system_info"]["volumes"]
+        return volumes
+
+    @property
+    def current_device_ids(self) -> set[str]:
+        """Return the device identifiers of the NAS and its present parts."""
+        if self._cached_data is None:
+            return set()
+        return {
+            self._cached_data["device_info"]["serial_number"],
+            *(disk["sn"] for disk in self.disks),
+            *(volume["id"] for volume in self.volumes),
+        }
+
+    def drive_device_of(self, disk: dict[str, Any]) -> str | None:
+        """Return the configured path of a reported disk.
+
+        Only validated configuration contributes command paths. API names are
+        untrusted identifiers and must match a configured basename exactly.
+        """
+        return next(
+            (
+                path
+                for path in self.drive_devices
+                if path.rsplit("/", 1)[-1] == disk.get("name")
+            ),
+            None,
+        )
 
     def cached_setup_data(self) -> dict[str, Any] | None:
         """Return a stale initial snapshot without performing any I/O."""
@@ -345,11 +429,11 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Start the single owned lightweight probe loop."""
         if self.power_client is None or self._closed or self._probe_task is not None:
             return
-        if self._config_entry is None:
+        if self.config_entry is None:
             raise RuntimeError("A config entry is required for the power probe loop")
         coroutine = self._async_power_probe_loop()
         try:
-            self._probe_task = self._config_entry.async_create_background_task(
+            self._probe_task = self.config_entry.async_create_background_task(
                 self.hass,
                 coroutine,
                 name="mycloud power probe",
@@ -381,7 +465,8 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._api_started:
             return
         try:
-            await self._api_client.__aenter__()
+            # The session stays open across polls, so no "async with" fits here.
+            await self._api_client.__aenter__()  # pylint: disable=unnecessary-dunder-call
         except BaseException:
             session = getattr(self._api_client, "session", None)
             if session is not None and not getattr(session, "closed", False):
@@ -394,10 +479,15 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._api_stage = stage
         self.async_update_listeners()
 
-    async def _async_fetch_once(self, api_client) -> dict[str, Any]:
-        # Wake-phase polls always refresh the complete snapshot. Legacy mode
-        # retains its prior dynamic-only refresh once static data is cached.
-        include_static = self.power_client is not None or self._cached_data is None
+    async def _async_fetch_once(self, api_client: Any) -> dict[str, Any]:
+        # Wake-phase polls always refresh the complete snapshot. Legacy mode reads
+        # the static data once per start: taken from the stored snapshot, a new
+        # firmware version would never show up.
+        include_static = (
+            self.power_client is not None
+            or not self._static_data_read
+            or self._cached_data is None
+        )
         self._set_api_stage("system_info")
         result = {"system_info": await api_client.system_info()}
         self._set_api_stage("system_status")
@@ -408,11 +498,13 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._set_api_stage("system_version")
             result["system_version"] = await api_client.system_version()
         else:
+            assert self._cached_data is not None
             result["device_info"] = deepcopy(self._cached_data["device_info"])
             result["system_version"] = deepcopy(self._cached_data["system_version"])
+        self._static_data_read = True
         return result
 
-    async def _async_fetch_with_reauth(self, api_client) -> dict[str, Any]:
+    async def _async_fetch_with_reauth(self, api_client: Any) -> dict[str, Any]:
         try:
             return await self._async_fetch_once(api_client)
         except Exception as err:
@@ -434,7 +526,8 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         entered = False
         self._active_api_client = api_client
         try:
-            await api_client.__aenter__()
+            # Closed below in a shielded task, which "async with" cannot do.
+            await api_client.__aenter__()  # pylint: disable=unnecessary-dunder-call
             entered = True
             return await self._async_fetch_with_reauth(api_client)
         finally:
@@ -452,7 +545,7 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._active_api_client = None
 
     @staticmethod
-    async def _async_close_short_api(api_client, entered: bool) -> None:
+    async def _async_close_short_api(api_client: Any, entered: bool) -> None:
         """Close an entered or partially opened short-lived API client."""
         if entered:
             await api_client.__aexit__(None, None, None)
@@ -478,7 +571,9 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _diagnostic_signature(self) -> tuple[Any, ...]:
         return (
-            tuple((device, self.power_states.get(device)) for device in self.drive_devices),
+            tuple(
+                (device, self.power_states.get(device)) for device in self.drive_devices
+            ),
             tuple(
                 (device, self._last_confirmed_power_states.get(device))
                 for device in self.drive_devices
@@ -493,9 +588,38 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.last_api_error,
         )
 
+    def _update_probe_issue(self) -> None:
+        """Raise a repair issue for a lasting probe failure the user can fix.
+
+        A single rejected login is not enough: the EX2 Ultra also refuses logins
+        while all of its few SSH sessions are taken.
+        """
+        if self.config_entry is None:
+            return
+        if self.power_probe_status != "error":
+            ir.async_delete_issue(self.hass, DOMAIN, probe_issue_id(self.config_entry))
+            return
+        issue = _PROBE_ISSUES.get(self.power_probe_error_type or "")
+        if issue is None or self.consecutive_probe_failures < PROBE_ISSUE_THRESHOLD:
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            probe_issue_id(self.config_entry),
+            config_entry_id=self.config_entry.entry_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=issue,
+            translation_placeholders={
+                "title": self.config_entry.title,
+                "drive_devices": ", ".join(self.drive_devices),
+            },
+        )
+
     def _log_probe_transition(self) -> None:
         summary = tuple(
-            self.power_states.get(device, POWER_UNKNOWN) for device in self.drive_devices
+            self.power_states.get(device, POWER_UNKNOWN)
+            for device in self.drive_devices
         )
         if summary == self._last_probe_summary:
             return
@@ -526,9 +650,8 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.power_probe_error_duration_seconds = failure.duration_seconds
         self.power_probe_type = failure.probe_type
         self.last_power_probe_error = failure.summary
-        should_log = (
-            failure != self._last_logged_probe_failure
-            or (is_command_timeout and self.consecutive_command_timeouts <= 3)
+        should_log = failure != self._last_logged_probe_failure or (
+            is_command_timeout and self.consecutive_command_timeouts <= 3
         )
         if should_log:
             log_probe_failure(
@@ -541,11 +664,9 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _record_probe_success(self, states: dict[str, str], check_time: str) -> None:
         # Only configured paths and known states leave the power client.
         self.power_states = {
-            device: (
-                states.get(device)
-                if states.get(device) in _KNOWN_POWER_STATES
-                else POWER_UNKNOWN
-            )
+            device: state
+            if (state := states.get(device)) in _KNOWN_POWER_STATES
+            else POWER_UNKNOWN
             for device in self.drive_devices
         }
         previous_failures = self.consecutive_probe_failures
@@ -602,6 +723,7 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             check_time = _utc_now()
             self._record_probe_success(states, check_time)
         self.last_power_check = _utc_now()
+        self._update_probe_issue()
         await self._async_persist_new_fingerprint()
         self._log_probe_transition()
 
@@ -651,9 +773,18 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._last_logged_api_failure = failure
             if failure.error_type == "authentication_failed":
                 raise ConfigEntryAuthFailed(
-                    f"WD API rejected the credentials: {failure.summary}"
+                    translation_domain=DOMAIN,
+                    translation_key="api_credentials_rejected",
+                    translation_placeholders={"reason": failure.summary},
                 ) from None
-            raise UpdateFailed(f"WD API snapshot failed: {failure.summary}") from None
+            error_class = (
+                UpdateFailedUnreachable if failure.unreachable else UpdateFailed
+            )
+            raise error_class(
+                translation_domain=DOMAIN,
+                translation_key="api_snapshot_failed",
+                translation_placeholders={"reason": failure.summary},
+            ) from None
 
         if self._last_logged_api_failure is not None:
             self._integration_logger.info("WD API snapshot recovered")
@@ -681,17 +812,20 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not all_active:
             self._api_poll_decision = self.api_block_reason or "unknown"
             if self._cached_data is None:
-                raise UpdateFailed(FIRST_SETUP_MESSAGE)
+                raise UpdateFailed(
+                    translation_domain=DOMAIN, translation_key="first_setup_pending"
+                )
             return self._cached_result(True), changed
 
         now = self.last_power_check or _utc_now()
         interval_due = self._interval_due(now)
-        immediate_wake_poll = (
-            self._wake_poll_pending
-            and (self._last_api_attempt_at is None or not self._last_api_attempt_failed)
+        immediate_wake_poll = self._wake_poll_pending and (
+            self._last_api_attempt_at is None or not self._last_api_attempt_failed
         )
         if immediate_wake_poll or interval_due:
-            self._api_poll_decision = "wake_phase" if immediate_wake_poll else "interval_due"
+            self._api_poll_decision = (
+                "wake_phase" if immediate_wake_poll else "interval_due"
+            )
             # Consume before access. Failures cannot create a rapid retry loop.
             self._wake_poll_pending = False
             return await self._async_full_poll(now), True
@@ -699,13 +833,13 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._api_poll_decision = "interval_wait"
         if self._cached_data is None:
             raise UpdateFailed(
-                "The WD API poll failed and no cached data is available. Waiting for "
-                "the configured API interval or an integration restart before retrying."
+                translation_domain=DOMAIN, translation_key="api_interval_wait"
             )
         # An active, recent snapshot is not stale merely because this lightweight
         # probe intentionally skipped a full API poll.
         return self._cached_result(self._last_api_attempt_failed), changed
 
+    @override
     async def _async_update_data(self) -> dict[str, Any]:
         async with self._cycle_lock:
             if self.power_client is not None:
@@ -713,39 +847,66 @@ class MyCloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return data
             return await self._async_full_poll(_utc_now())
 
+    @callback
+    def _async_publish_failure(self, err: Exception) -> None:
+        """Make the entities unavailable.
+
+        Unlike async_set_update_error this does not log: the probe and the API
+        poll have already logged their failure once, without raw exception data.
+        """
+        self.last_exception = err
+        self.last_update_success = False
+
+    async def _async_loop_cycle(self) -> None:
+        """Run one probe cycle and publish what changed."""
+        try:
+            async with self._cycle_lock:
+                data, relevant = await self._async_sleep_aware_cycle()
+        except ConfigEntryAuthFailed as err:
+            # Rejected WD credentials: ask the user to sign in again. The
+            # attempt timestamp still throttles retries to the API interval.
+            self._async_publish_failure(err)
+            if self.config_entry is not None:
+                self.config_entry.async_start_reauth(self.hass)
+        except UpdateFailed as err:
+            if self._cached_data is None:
+                self._async_publish_failure(err)
+            else:
+                # The diagnostics keep the last snapshot, marked stale, while
+                # the entities report unavailable (see nas_data_current). The
+                # attempt timestamp throttles any retry until the interval.
+                self.async_set_updated_data(self._cached_result(True))
+        else:
+            if relevant:
+                self.async_set_updated_data(data)
+
     async def _async_power_probe_loop(self) -> None:
+        error_logged = False
         while True:
             try:
                 self._probe_loop_status = "checking"
                 self.async_update_listeners()
-                async with self._cycle_lock:
-                    data, relevant = await self._async_sleep_aware_cycle()
+                await self._async_loop_cycle()
+                self._probe_loop_status = "waiting"
+                # Refresh diagnostics even without a first API snapshot or a change
+                # in the NAS values. This performs no network I/O.
+                self.async_update_listeners()
+                error_logged = False
             except asyncio.CancelledError:
                 self._probe_loop_status = "stopped"
                 raise
-            except ConfigEntryAuthFailed as err:
-                # Rejected WD credentials: ask the user to sign in again. The
-                # attempt timestamp still throttles retries to the API interval.
-                self.async_set_update_error(err)
-                if self._config_entry is not None:
-                    self._config_entry.async_start_reauth(self.hass)
-            except UpdateFailed as err:
-                if self._cached_data is None:
-                    self.async_set_update_error(err)
-                else:
-                    # The diagnostics keep the last snapshot, marked stale, while
-                    # the entities report unavailable (see nas_data_current). The
-                    # attempt timestamp throttles any retry until the interval.
-                    self.async_set_updated_data(self._cached_result(True))
-            else:
-                if relevant:
-                    self.async_set_updated_data(data)
-            self._probe_loop_status = "waiting"
-            # Refresh diagnostics even without a first API snapshot or a change
-            # in the NAS values. This performs no network I/O.
-            self.async_update_listeners()
+            except Exception:
+                # Nothing restarts this loop before the next reload, so an
+                # unexpected error must not end it.
+                if not error_logged:
+                    self._integration_logger.exception(
+                        "Unexpected error in the power probe loop"
+                    )
+                    error_logged = True
+                self._probe_loop_status = "waiting"
             await self._sleep(self.next_probe_delay)
 
+    @override
     async def async_shutdown(self) -> None:
         """Cancel the owned timer and close HTTP/SSH resources exactly once."""
         if self._closed:

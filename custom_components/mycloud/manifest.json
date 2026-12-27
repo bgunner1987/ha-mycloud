@@ -1,11 +1,24 @@
 {
   "domain": "mycloud",
   "name": "My Cloud",
-  "codeowners": ["@bgunner1987"],
+  "categories": [
+    "computers_network.nas_servers"
+  ],
+  "codeowners": [
+    "@bgunner1987"
+  ],
   "config_flow": true,
+  "connectivity": [
+    "network"
+  ],
   "documentation": "https://github.com/bgunner1987/ha-mycloud",
+  "integration_type": "device",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/bgunner1987/ha-mycloud/issues",
-  "requirements": ["asyncssh>=2.24.0", "wdnas-client>=0.9.4"],
-  "version": "1.4.0"
+  "quality_scale": "silver",
+  "requirements": [
+    "asyncssh>=2.24.1",
+    "wdnas-client==0.9.4"
+  ],
+  "version": "1.5.0"
 }

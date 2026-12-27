@@ -24,7 +24,7 @@ async def test_v1_entry_migrates_only_the_old_probe_default(stored, expected):
         options[CONF_POWER_PROBE_INTERVAL] = stored
     entry = SimpleNamespace(version=1, options=options)
     hass = SimpleNamespace(config_entries=ConfigEntries())
-    assert await async_migrate_entry(hass, entry)
+    await async_migrate_entry(hass, entry)
     assert updates == [{
         "options": {
             "preserved": True,

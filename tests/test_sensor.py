@@ -30,9 +30,10 @@ def make_coordinator(power_state):
         power_probe_status="unknown" if power_state == POWER_UNKNOWN else "ok",
         consecutive_probe_failures=0,
         visible_power_states={"/dev/sda": power_state},
+        drive_device_of=lambda disk: f"/dev/{disk['name']}",
         data={
             "system_info": {
-                "disks": [{"name": "1", "temp": 31, "sleep": False}]
+                "disks": [{"name": "sda", "sn": "serial", "temp": 31, "sleep": False}]
             },
             "power_states": {"/dev/sda": power_state},
             "sleep_aware_enabled": True,
@@ -56,8 +57,7 @@ def test_sleep_sensor_prefers_live_hdparm_state(power_state, is_on, available):
         {},
         "serial",
         "Disk 1",
-        {"name": "1"},
-        "/dev/sda",
+        {"name": "sda"},
     )
 
     assert entity.is_on is is_on
@@ -70,7 +70,7 @@ def test_cached_temperature_and_freshness_attributes_are_retained():
         {},
         "serial",
         "Disk 1",
-        {"name": "1"},
+        {"name": "sda"},
     )
 
     assert entity.native_value == 31.0

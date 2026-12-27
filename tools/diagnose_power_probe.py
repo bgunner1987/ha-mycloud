@@ -1,7 +1,7 @@
 """Run the installed source's real AsyncSSH probe without Home Assistant.
 
 Usage: python tools/diagnose_power_probe.py --host NAS --username sshd
-Requires asyncssh. Prompts for the password; never prints raw remote output or
+Requires Python 3.14 and asyncssh. Prompts for the password; never prints raw remote output or
 credentials. Does not make WD API calls or alter Home Assistant's host-key pin.
 """
 
@@ -12,9 +12,9 @@ import asyncio
 import getpass
 import importlib
 import json
+from pathlib import Path
 import sys
 import types
-from pathlib import Path
 
 # Load the actual source package without running its HA-specific __init__.py.
 package = types.ModuleType("_mycloud_probe_runtime")

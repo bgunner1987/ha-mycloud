@@ -7,15 +7,13 @@ from pathlib import Path
 import pytest
 from test_coordinator import FakeAPI, FakeProbe, make_coordinator
 
-from custom_components.mycloud.const import (
-    INTEGRATION_VERSION,
-)
+from custom_components.mycloud.const import INTEGRATION_VERSION
 from custom_components.mycloud.power_probe import POWER_ACTIVE
 
 
 def test_running_version_matches_manifest():
     manifest = Path(__file__).parents[1] / "custom_components/mycloud/manifest.json"
-    assert json.loads(manifest.read_text())["version"] == INTEGRATION_VERSION == "1.4.0"
+    assert json.loads(manifest.read_text())["version"] == INTEGRATION_VERSION == "1.5.0"
 
 
 @pytest.mark.asyncio

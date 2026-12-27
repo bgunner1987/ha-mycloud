@@ -1,12 +1,11 @@
 """Non-waking SSH power-state probe for WD My Cloud disks."""
 
-from __future__ import annotations
-
 import asyncio
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 import hmac
 import re
-from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, override
 
 import asyncssh
 
@@ -76,37 +75,39 @@ def build_smartctl_command(drive_devices: Sequence[str]) -> str:
             "for mycloud_candidate in /usr/sbin/smartctl /usr/bin/smartctl "
             "/sbin/smartctl /bin/smartctl; do "
             'if test -x "$mycloud_candidate"; then '
-            'mycloud_smartctl=$mycloud_candidate; break; fi; done'
+            "mycloud_smartctl=$mycloud_candidate; break; fi; done"
         ),
         (
             'if test -z "$mycloud_smartctl"; then '
-            'mycloud_smartctl=$(command -v smartctl 2>/dev/null) || mycloud_smartctl=; fi'
+            "mycloud_smartctl=$(command -v smartctl 2>/dev/null) || mycloud_smartctl=; fi"
         ),
     ]
     for device in parse_drive_devices(drive_devices):
-        lines.extend((
-            f"printf '{_SMARTCTL_DEVICE}{device}\\n'",
+        lines.extend(
             (
-                f"if ! test -b {device}; then "
-                f"printf '{_SMARTCTL_ERROR}device_missing\\n'; mycloud_status=2; "
-                'elif test -z "$mycloud_smartctl"; then '
-                f"printf '{_SMARTCTL_ERROR}program_missing\\n'; mycloud_status=127; "
-                f'elif LC_ALL=C "$mycloud_smartctl" -d sat -n standby,3 {device} 2>&1; '
-                'then mycloud_status=0; else mycloud_status=$?; fi'
-            ),
-            f"printf '\\n{_SMARTCTL_STATUS}%s\\n' \"$mycloud_status\"",
-        ))
+                f"printf '{_SMARTCTL_DEVICE}{device}\\n'",
+                (
+                    f"if ! test -b {device}; then "
+                    f"printf '{_SMARTCTL_ERROR}device_missing\\n'; mycloud_status=2; "
+                    'elif test -z "$mycloud_smartctl"; then '
+                    f"printf '{_SMARTCTL_ERROR}program_missing\\n'; mycloud_status=127; "
+                    f'elif LC_ALL=C "$mycloud_smartctl" -d sat -n standby,3 {device} 2>&1; '
+                    "then mycloud_status=0; else mycloud_status=$?; fi"
+                ),
+                f"printf '\\n{_SMARTCTL_STATUS}%s\\n' \"$mycloud_status\"",
+            )
+        )
     return "\n".join(lines)
 
 
-def parse_smartctl_states(
-    output: str, drive_devices: Sequence[str],
-    *, diagnostics: dict[str, dict[str, Any]] | None = None,
-) -> dict[str, str]:
-    """Require a complete, unambiguous per-disk result; never infer awake."""
-    devices = parse_drive_devices(drive_devices)
+def _parse_smartctl_sections(
+    output: str,
+    devices: Sequence[str],
+    diagnostics: dict[str, dict[str, Any]],
+) -> dict[str, tuple[list[str], int]]:
+    """Split framed output into the lines and the exit status of each disk."""
     sections: dict[str, tuple[list[str], int | None]] = {}
-    current = None
+    current: str | None = None
     for line in output.splitlines():
         if line.startswith(_SMARTCTL_DEVICE):
             device = line.removeprefix(_SMARTCTL_DEVICE)
@@ -116,10 +117,11 @@ def parse_smartctl_states(
                 raise ValueError("Missing smartctl status")
             current = device
             sections[device] = ([], None)
-            if diagnostics is not None:
-                diagnostics[device] = {
-                    "state": POWER_UNKNOWN, "exit_status": None, "error_type": None,
-                }
+            diagnostics[device] = {
+                "state": POWER_UNKNOWN,
+                "exit_status": None,
+                "error_type": None,
+            }
         elif line.startswith(_SMARTCTL_STATUS):
             if current is None or sections[current][1] is not None:
                 raise ValueError("Unexpected smartctl status")
@@ -130,67 +132,89 @@ def parse_smartctl_states(
             if not 0 <= status <= 255:
                 raise ValueError("Invalid smartctl status")
             sections[current] = (sections[current][0], status)
-            if diagnostics is not None:
-                diagnostics[current]["exit_status"] = status
+            diagnostics[current]["exit_status"] = status
         elif current is not None:
-            if sections[current][1] is not None:
-                if line.strip():
-                    raise ValueError("Unexpected output after smartctl status")
-            else:
+            if sections[current][1] is None:
                 sections[current][0].append(line)
+            elif line.strip():
+                raise ValueError("Unexpected output after smartctl status")
         elif line.strip():
             raise ValueError("Unframed smartctl output")
     if set(sections) != set(devices):
         raise ValueError("Missing smartctl device")
+    complete: dict[str, tuple[list[str], int]] = {}
+    for device, (lines, exit_status) in sections.items():
+        if exit_status is None:
+            raise ValueError("Missing smartctl status")
+        complete[device] = (lines, exit_status)
+    return complete
 
-    states = {}
-    failure = None
-    for device in devices:
-        lines, status = sections[device]
-        device_diagnostic = {
-            "state": POWER_UNKNOWN, "exit_status": status, "error_type": None,
-        }
-        if diagnostics is not None:
-            diagnostics[device] = device_diagnostic
-        error_markers = [
-            line.removeprefix(_SMARTCTL_ERROR)
-            for line in lines if line.startswith(_SMARTCTL_ERROR)
-        ]
-        if status not in (None, 0, 3):
-            error_type = "command_failed"
-            if error_markers == ["device_missing"] and status == 2:
-                error_type = "device_missing"
-            elif status == 127:
-                error_type = "program_missing"
-            device_diagnostic["error_type"] = error_type
-            failure = failure or PowerProbeError(
-                "smartctl power-state command failed", stage="command",
-                error_type=error_type,
-                detail=error_type if error_type != "command_failed" else "nonzero_exit",
-                exit_status=status, probe_type="smartctl_sat_power_state",
-            )
-            continue
+
+def _smartctl_error_type(lines: list[str], status: int) -> str | None:
+    """Return the failure category of one disk, or None after a power check."""
+    error_markers = [
+        line.removeprefix(_SMARTCTL_ERROR)
+        for line in lines
+        if line.startswith(_SMARTCTL_ERROR)
+    ]
+    if status in (0, 3):
         if error_markers:
             raise ValueError("Inconsistent smartctl error marker")
-        matches = [
-            match for line in lines if (match := _SMARTCTL_STATE.fullmatch(line))
-        ]
-        unknowns = [line for line in lines if _SMARTCTL_UNKNOWN.fullmatch(line)]
-        if len(matches) + len(unknowns) != 1 or status is None:
-            raise ValueError("Missing or ambiguous smartctl power state")
-        if unknowns:
-            if status != 0:
-                raise ValueError("Unexpected smartctl unknown-state status")
-            states[device] = POWER_UNKNOWN
+        return None
+    if error_markers == ["device_missing"] and status == 2:
+        return "device_missing"
+    if status == 127:
+        return "program_missing"
+    return "command_failed"
+
+
+def _parse_smartctl_state(lines: list[str], status: int) -> str:
+    """Read the one power state line of a disk, consistent with its status."""
+    matches = [match for line in lines if (match := _SMARTCTL_STATE.fullmatch(line))]
+    unknowns = [line for line in lines if _SMARTCTL_UNKNOWN.fullmatch(line)]
+    if len(matches) + len(unknowns) != 1:
+        raise ValueError("Missing or ambiguous smartctl power state")
+    if unknowns:
+        if status != 0:
+            raise ValueError("Unexpected smartctl unknown-state status")
+        return POWER_UNKNOWN
+    state, printed_exit = matches[0].groups()
+    if state in _SMARTCTL_AWAKE and status == 0 and printed_exit is None:
+        return POWER_ACTIVE
+    if state in _SMARTCTL_ASLEEP and status == 3 and printed_exit == "3":
+        return POWER_STANDBY
+    raise ValueError("Unrecognized or inconsistent smartctl power state")
+
+
+def parse_smartctl_states(
+    output: str,
+    drive_devices: Sequence[str],
+    *,
+    diagnostics: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    """Require a complete, unambiguous per-disk result; never infer awake."""
+    devices = parse_drive_devices(drive_devices)
+    if diagnostics is None:
+        diagnostics = {}
+    sections = _parse_smartctl_sections(output, devices, diagnostics)
+
+    states: dict[str, str] = {}
+    failure: PowerProbeError | None = None
+    for device in devices:
+        lines, status = sections[device]
+        if (error_type := _smartctl_error_type(lines, status)) is not None:
+            diagnostics[device]["error_type"] = error_type
+            failure = failure or PowerProbeError(
+                "smartctl power-state command failed",
+                stage="command",
+                error_type=error_type,
+                detail=error_type if error_type != "command_failed" else "nonzero_exit",
+                exit_status=status,
+                probe_type="smartctl_sat_power_state",
+            )
             continue
-        state, printed_exit = matches[0].groups()
-        if state in _SMARTCTL_AWAKE and status == 0 and printed_exit is None:
-            states[device] = POWER_ACTIVE
-        elif state in _SMARTCTL_ASLEEP and status == 3 and printed_exit == "3":
-            states[device] = POWER_STANDBY
-        else:
-            raise ValueError("Unrecognized or inconsistent smartctl power state")
-        device_diagnostic["state"] = states[device]
+        states[device] = _parse_smartctl_state(lines, status)
+        diagnostics[device]["state"] = states[device]
     if failure is not None:
         raise failure
     return states
@@ -222,9 +246,7 @@ def parse_hdparm_state(output: str) -> str:
     return state if state in (POWER_ACTIVE, POWER_STANDBY) else POWER_UNKNOWN
 
 
-def parse_hdparm_states(
-    output: str, drive_devices: Sequence[str]
-) -> dict[str, str]:
+def parse_hdparm_states(output: str, drive_devices: Sequence[str]) -> dict[str, str]:
     """Parse one multi-device hdparm response without positional assumptions.
 
     ``hdparm`` prefixes each device result with the device path. Requiring exactly
@@ -273,10 +295,14 @@ class _PinnedSSHClient(asyncssh.SSHClient):
         expected_fingerprint: str | None,
         fingerprint_seen: Callable[[str], None],
     ) -> None:
+        """Remember the pin, or how to report the key seen without one."""
         self._expected_fingerprint = expected_fingerprint
         self._fingerprint_seen = fingerprint_seen
 
-    def validate_host_public_key(self, host, addr, port, key) -> bool:
+    @override
+    def validate_host_public_key(
+        self, host: str, addr: str, port: int, key: asyncssh.SSHKey
+    ) -> bool:
         """Accept the first key and require an exact match thereafter."""
         fingerprint = key.get_fingerprint("sha256")
         if self._expected_fingerprint is None:
@@ -301,6 +327,7 @@ class SSHPowerStateClient:
         *,
         probe_method: str = DEFAULT_POWER_PROBE_METHOD,
     ) -> None:
+        """Validate the settings; nothing is connected yet."""
         if probe_method not in (PROBE_METHOD_HDPARM, PROBE_METHOD_SMARTCTL_SAT):
             raise ValueError("Unsupported power probe method")
         self._probe_method = probe_method
@@ -311,7 +338,6 @@ class SSHPowerStateClient:
         self._drive_devices = parse_drive_devices(drive_devices)
         self._expected_fingerprint = expected_fingerprint
         self._fingerprint = expected_fingerprint
-        self._observed_fingerprint: str | None = None
         self._timeout = timeout
         self._connection: Any | None = None
         self._process: Any | None = None
@@ -334,8 +360,8 @@ class SSHPowerStateClient:
             else "hdparm_power_state"
         )
 
-    def _probe_error(self, *args, **kwargs) -> PowerProbeError:
-        return PowerProbeError(*args, probe_type=self.probe_type, **kwargs)
+    def _probe_error(self, message: str, **kwargs: Any) -> PowerProbeError:
+        return PowerProbeError(message, probe_type=self.probe_type, **kwargs)
 
     @property
     def fingerprint(self) -> str | None:
@@ -347,16 +373,13 @@ class SSHPowerStateClient:
         """Return validated drive paths in configured order."""
         return self._drive_devices
 
-    def _fingerprint_seen(self, fingerprint: str) -> None:
-        self._observed_fingerprint = fingerprint
-
-    async def _async_connect(self):
+    async def _async_connect(self) -> asyncssh.SSHClientConnection:
         started = asyncio.get_running_loop().time()
+        # Filled by the validator when there is no pinned host key yet.
+        seen_fingerprints: list[str] = []
         validator = _PinnedSSHClient(
-            self._expected_fingerprint,
-            self._fingerprint_seen,
+            self._expected_fingerprint, seen_fingerprints.append
         )
-        self._observed_fingerprint = None
         try:
             connection = await asyncio.wait_for(
                 asyncssh.connect(
@@ -388,17 +411,94 @@ class SSHPowerStateClient:
         except Exception as err:
             raise self._probe_error(
                 "SSH connection or host-key validation failed",
-                stage="connect", detail="connect_failed",
+                stage="connect",
+                detail="connect_failed",
                 duration_seconds=asyncio.get_running_loop().time() - started,
             ) from err
 
         self._connection = connection
 
-        if self._expected_fingerprint is None and self._observed_fingerprint:
-            self._fingerprint = self._observed_fingerprint
-            self._expected_fingerprint = self._observed_fingerprint
+        if self._expected_fingerprint is None and seen_fingerprints:
+            self._fingerprint = seen_fingerprints[-1]
+            self._expected_fingerprint = seen_fingerprints[-1]
 
         return connection
+
+    async def _async_read_states(
+        self, connection: asyncssh.SSHClientConnection
+    ) -> dict[str, str]:
+        """Run the probe command once and parse the state of every drive."""
+        use_smartctl = self._probe_method == PROBE_METHOD_SMARTCTL_SAT
+        command = (
+            build_smartctl_command(self._drive_devices)
+            if use_smartctl
+            else f"{HDPARM_PATH} -C {' '.join(self._drive_devices)}"
+        )
+        started = asyncio.get_running_loop().time()
+
+        async def run_command() -> asyncssh.SSHCompletedProcess:
+            self._process = await connection.create_process(command)
+            self._process_running = True
+            result = await self._process.wait(check=False)
+            self._process_running = False
+            return result
+
+        try:
+            # One budget covers both opening the exec channel and waiting for
+            # hdparm. On timeout, async_close() explicitly terminates and closes
+            # the retained process before closing the SSH connection.
+            result = await asyncio.wait_for(run_command(), timeout=self._timeout)
+        except TimeoutError as err:
+            raise self._probe_error(
+                "SSH power-state command timed out",
+                stage="command",
+                error_type="timeout",
+                detail="command_timeout",
+                duration_seconds=(asyncio.get_running_loop().time() - started),
+            ) from err
+        self.last_command_exit_status = (
+            result.exit_status
+            if type(result.exit_status) is int and 0 <= result.exit_status <= 255
+            else None
+        )
+        if result.exit_status != 0:
+            raise self._probe_error(
+                "SSH power-state command failed",
+                stage="command",
+                error_type="command_failed",
+                detail="nonzero_exit",
+                exit_status=result.exit_status,
+                duration_seconds=(asyncio.get_running_loop().time() - started),
+            )
+        output = "\n".join(
+            stream
+            for stream in (result.stdout, result.stderr)
+            if isinstance(stream, str)
+        )
+        try:
+            if use_smartctl:
+                states = parse_smartctl_states(
+                    output, self._drive_devices, diagnostics=self.device_diagnostics
+                )
+            else:
+                states = parse_hdparm_states(output, self._drive_devices)
+                self.device_diagnostics = {
+                    device: {"state": state, "exit_status": None, "error_type": None}
+                    for device, state in states.items()
+                }
+        except ValueError as err:
+            raise self._probe_error(
+                "Unrecognized power-state response",
+                stage="command",
+                error_type="parse_failed",
+                detail=(
+                    "unrecognized_smartctl_output"
+                    if use_smartctl
+                    else "unrecognized_hdparm_output"
+                ),
+                duration_seconds=(asyncio.get_running_loop().time() - started),
+            ) from err
+        return states
 
     async def _async_check_once(self) -> dict[str, str]:
         """Read every configured drive through one connection and one exec channel."""
@@ -411,79 +511,14 @@ class SSHPowerStateClient:
         failure: BaseException | None = None
         try:
             connection = await self._async_connect()
-            use_smartctl = self._probe_method == PROBE_METHOD_SMARTCTL_SAT
-            command = (
-                build_smartctl_command(self._drive_devices)
-                if use_smartctl
-                else f"{HDPARM_PATH} -C {' '.join(self._drive_devices)}"
-            )
-            started = asyncio.get_running_loop().time()
-
-            async def run_command():
-                self._process = await connection.create_process(command)
-                self._process_running = True
-                result = await self._process.wait(check=False)
-                self._process_running = False
-                return result
-
-            try:
-                # One budget covers both opening the exec channel and waiting for
-                # hdparm. On timeout, async_close() explicitly terminates and closes
-                # the retained process before closing the SSH connection.
-                result = await asyncio.wait_for(run_command(), timeout=self._timeout)
-            except TimeoutError as err:
-                raise self._probe_error(
-                    "SSH power-state command timed out",
-                    stage="command",
-                    error_type="timeout",
-                    detail="command_timeout",
-                    duration_seconds=(
-                        asyncio.get_running_loop().time() - started
-                    ),
-                ) from err
-            self.last_command_exit_status = (
-                result.exit_status
-                if type(result.exit_status) is int and 0 <= result.exit_status <= 255
-                else None
-            )
-            if result.exit_status != 0:
-                raise self._probe_error(
-                    "SSH power-state command failed", stage="command",
-                    error_type="command_failed", detail="nonzero_exit",
-                    exit_status=result.exit_status,
-                    duration_seconds=(
-                        asyncio.get_running_loop().time() - started
-                    ),
-                )
-            output = f"{result.stdout or ''}\n{result.stderr or ''}"
-            try:
-                if use_smartctl:
-                    states = parse_smartctl_states(
-                        output, self._drive_devices, diagnostics=self.device_diagnostics
-                    )
-                else:
-                    states = parse_hdparm_states(output, self._drive_devices)
-                    self.device_diagnostics = {
-                        device: {"state": state, "exit_status": None, "error_type": None}
-                        for device, state in states.items()
-                    }
-            except ValueError as err:
-                raise self._probe_error(
-                    "Unrecognized power-state response", stage="command",
-                    error_type="parse_failed",
-                    detail=(
-                        "unrecognized_smartctl_output"
-                        if use_smartctl else "unrecognized_hdparm_output"
-                    ),
-                    duration_seconds=(
-                        asyncio.get_running_loop().time() - started
-                    ),
-                ) from err
+            states = await self._async_read_states(connection)
         except (PowerProbeError, asyncio.CancelledError) as err:
             failure = err
         except Exception as err:  # noqa: BLE001 - AsyncSSH exposes varied errors
             failure = self._probe_error(
-                "SSH power-state command failed", stage="command", detail="command_failed",
+                "SSH power-state command failed",
+                stage="command",
+                detail="command_failed",
             )
             failure.__cause__ = err
             failure.__suppress_context__ = True
@@ -507,8 +542,10 @@ class SSHPowerStateClient:
         except Exception as cleanup_error:  # noqa: BLE001 - normalize SSH cleanup
             if failure is None:
                 failure = self._probe_error(
-                    "SSH connection cleanup failed", stage="cleanup",
-                    error_type="connection_failed", detail="cleanup_failed",
+                    "SSH connection cleanup failed",
+                    stage="cleanup",
+                    error_type="connection_failed",
+                    detail="cleanup_failed",
                 )
                 failure.__cause__ = cleanup_error
                 failure.__suppress_context__ = True
@@ -518,7 +555,10 @@ class SSHPowerStateClient:
                 failure.error_type if isinstance(failure, PowerProbeError) else None
             )
             for diagnostic in self.device_diagnostics.values():
-                if diagnostic["state"] == POWER_UNKNOWN and not diagnostic["error_type"]:
+                if (
+                    diagnostic["state"] == POWER_UNKNOWN
+                    and not diagnostic["error_type"]
+                ):
                     diagnostic["error_type"] = safe_failure
             raise failure
 
@@ -540,27 +580,27 @@ class SSHPowerStateClient:
             try:
                 terminate = getattr(process, "terminate", None)
                 if process_running and callable(terminate):
-                    try:
+                    # Some embedded SSH servers don't support process signals.
+                    # Closing the channel and connection remains authoritative.
+                    with suppress(OSError, asyncssh.Error):
                         terminate()
-                    except (OSError, asyncssh.Error):
-                        # Some embedded SSH servers don't support process signals.
-                        # Closing the channel and connection remains authoritative.
-                        pass
                 process.close()
-                await asyncio.wait_for(
-                    process.wait_closed(), timeout=self._timeout
-                )
+                await asyncio.wait_for(process.wait_closed(), timeout=self._timeout)
             except TimeoutError as err:
                 cleanup_failure = self._probe_error(
-                    "SSH process cleanup timed out", stage="cleanup",
-                    error_type="timeout", detail="process_cleanup_timeout",
+                    "SSH process cleanup timed out",
+                    stage="cleanup",
+                    error_type="timeout",
+                    detail="process_cleanup_timeout",
                 )
                 cleanup_failure.__cause__ = err
                 cleanup_failure.__suppress_context__ = True
             except Exception as err:  # noqa: BLE001 - normalize SSH cleanup
                 cleanup_failure = self._probe_error(
-                    "SSH process cleanup failed", stage="cleanup",
-                    error_type="connection_failed", detail="cleanup_failed",
+                    "SSH process cleanup failed",
+                    stage="cleanup",
+                    error_type="connection_failed",
+                    detail="cleanup_failed",
                 )
                 cleanup_failure.__cause__ = err
                 cleanup_failure.__suppress_context__ = True
@@ -568,24 +608,26 @@ class SSHPowerStateClient:
         if connection is not None:
             connection.close()
             try:
-                await asyncio.wait_for(
-                    connection.wait_closed(), timeout=self._timeout
-                )
+                await asyncio.wait_for(connection.wait_closed(), timeout=self._timeout)
             except TimeoutError as err:
                 abort = getattr(connection, "abort", None)
                 if callable(abort):
                     abort()
                 connection_failure = self._probe_error(
-                    "SSH connection cleanup timed out", stage="cleanup",
-                    error_type="timeout", detail="cleanup_timeout",
+                    "SSH connection cleanup timed out",
+                    stage="cleanup",
+                    error_type="timeout",
+                    detail="cleanup_timeout",
                 )
                 connection_failure.__cause__ = err
                 connection_failure.__suppress_context__ = True
                 cleanup_failure = cleanup_failure or connection_failure
             except Exception as err:  # noqa: BLE001 - normalize SSH cleanup
                 connection_failure = self._probe_error(
-                    "SSH connection cleanup failed", stage="cleanup",
-                    error_type="connection_failed", detail="cleanup_failed",
+                    "SSH connection cleanup failed",
+                    stage="cleanup",
+                    error_type="connection_failed",
+                    detail="cleanup_failed",
                 )
                 connection_failure.__cause__ = err
                 connection_failure.__suppress_context__ = True

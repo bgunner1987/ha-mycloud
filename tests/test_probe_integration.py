@@ -1,13 +1,12 @@
 """Exercise coordinator diagnostics, available system entities and log suppression."""
 
+from datetime import UTC, datetime, timedelta
+from itertools import count
 import json
 import logging
-from datetime import datetime, timedelta, timezone
-from itertools import count
 
 import asyncssh
 import pytest
-from homeassistant.helpers.update_coordinator import UpdateFailed
 from test_coordinator import (
     ALL_ACTIVE,
     BLOCKED_STATES,
@@ -28,6 +27,7 @@ from custom_components.mycloud.sensor import (
     MyCloudDiskSleepSensor,
     MyCloudMemorySensor,
 )
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 
 class ErrorProbe(FakeProbe):
@@ -63,6 +63,13 @@ class CommandTimeoutProbe(FakeProbe):
         return dict(self.states)
 
 
+def failure_records(caplog):
+    return [
+        record for record in caplog.records
+        if record.name == "test" and record.getMessage().startswith("SSH power probe failed")
+    ]
+
+
 def warnings(caplog):
     return [
         record for record in caplog.records
@@ -86,9 +93,10 @@ async def test_error_diagnostics_on_unavailable_system_sensors(cause, expected, 
     coordinator, store = make_coordinator(api, probe)
     cpu = MyCloudCPUSensor(coordinator, {}, "test", "NAS")
     memory = MyCloudMemorySensor(coordinator, {}, "test", "NAS")
-    sleeping = MyCloudDiskSleepSensor(coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda")
+    sleeping = MyCloudDiskSleepSensor(coordinator, {}, "test", "Disk", {"name": "sda"})
     for failure_count in range(1, 4):
-        coordinator.data = await coordinator._async_update_data()
+        with caplog.at_level(logging.INFO):
+            coordinator.data = await coordinator._async_update_data()
         for entity in (cpu, memory):
             assert not entity.available
             attrs = entity.extra_state_attributes
@@ -118,8 +126,15 @@ async def test_error_diagnostics_on_unavailable_system_sensors(cause, expected, 
         assert memory.native_value == 40
     assert api.calls == []
     assert store.saved == []
-    assert len(warnings(caplog)) == 1
-    assert warnings(caplog)[0].exc_info is None
+    # Logged once; as info when the NAS just does not answer.
+    [record] = failure_records(caplog)
+    assert record.exc_info is None
+    assert record.levelno == (
+        logging.INFO
+        if expected in ("connection_failed", "timeout")
+        else logging.WARNING
+    )
+    assert len(warnings(caplog)) == (record.levelno == logging.WARNING)
     assert SECRET not in caplog.text
     # Diagnostics are snapshots, not mutable aliases into the coordinator.
     cpu.extra_state_attributes["power_states"].clear()
@@ -132,7 +147,7 @@ async def test_repeated_timeout_keeps_confirmed_state_but_api_gate_stays_closed(
     probe = CommandTimeoutProbe(ALL_ACTIVE)
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
 
     with caplog.at_level(logging.DEBUG):
@@ -203,7 +218,7 @@ async def test_security_failure_keeps_display_state_but_is_diagnosed_and_blocked
     probe = ErrorProbe(None)
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     api_calls_after_success = list(api.calls)
@@ -229,7 +244,7 @@ async def test_conclusive_state_then_unknown_keeps_per_drive_display(
     confirmed_state, expected_is_on, monkeypatch
 ):
     ticks = count()
-    base = datetime(2026, 9, 6, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 6, tzinfo=UTC)
     monkeypatch.setattr(
         "custom_components.mycloud.coordinator._utc_now",
         lambda: (base + timedelta(seconds=next(ticks))).isoformat(),
@@ -240,7 +255,7 @@ async def test_conclusive_state_then_unknown_keeps_per_drive_display(
     )
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     api_calls_after_conclusive = list(api.calls)
@@ -272,7 +287,7 @@ async def test_unknown_without_any_confirmed_state_is_unavailable():
     )
     coordinator, _ = make_coordinator(FakeAPI(), probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
 
     coordinator.data = await coordinator._async_update_data()
@@ -293,10 +308,10 @@ async def test_unknown_drive_retains_its_state_while_conclusive_peer_updates():
     )
     coordinator, _ = make_coordinator(api, probe)
     sda = MyCloudDiskSleepSensor(
-        coordinator, {}, "sda", "Disk sda", {"name": "sda"}, "/dev/sda"
+        coordinator, {}, "test", "Disk 1", {"name": "sda"}
     )
     sdc = MyCloudDiskSleepSensor(
-        coordinator, {}, "sdc", "Disk sdc", {"name": "sdc"}, "/dev/sdc"
+        coordinator, {}, "test2", "Disk 2", {"name": "sdc"}
     )
     coordinator.data = await coordinator._async_update_data()
 
@@ -363,7 +378,7 @@ async def test_unknown_recovers_immediately_to_new_conclusive_state(
     )
     coordinator, _ = make_coordinator(FakeAPI(), probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     assert not sleeping.available
@@ -390,7 +405,7 @@ async def test_repeated_unknown_never_changes_confirmed_sleeping_state():
     )
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     api_calls = list(api.calls)
@@ -415,7 +430,7 @@ async def test_probe_error_after_restart_keeps_api_cache_but_no_power_state():
     )
     cpu = MyCloudCPUSensor(coordinator, {}, "test", "NAS")
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
 
     coordinator.data = await coordinator._async_update_data()
@@ -433,7 +448,7 @@ async def test_probe_error_after_restart_keeps_api_cache_but_no_power_state():
 @pytest.mark.asyncio
 async def test_changed_cause_logs_once_and_recovery_rearms_logging(caplog, monkeypatch):
     ticks = count()
-    base = datetime(2026, 9, 4, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 4, tzinfo=UTC)
     monkeypatch.setattr(
         "custom_components.mycloud.coordinator._utc_now",
         lambda: (base + timedelta(seconds=60 * next(ticks))).isoformat(),
@@ -485,12 +500,16 @@ async def test_changed_cause_logs_once_and_recovery_rearms_logging(caplog, monke
 async def test_diagnostics_survive_missing_cache(caplog):
     api = FakeAPI()
     coordinator, _ = make_coordinator(api, ErrorProbe(TimeoutError(SECRET)), with_cache=False)
-    with pytest.raises(UpdateFailed, match="Wake the NAS"):
+    with (
+        caplog.at_level(logging.INFO),
+        pytest.raises(UpdateFailed, match="Wake the NAS"),
+    ):
         await coordinator._async_update_data()
     assert coordinator.power_probe_diagnostics["power_probe_error_type"] == "timeout"
     assert coordinator.power_probe_diagnostics["last_power_check"]
     assert api.calls == []
-    assert len(warnings(caplog)) == 1
+    assert len(failure_records(caplog)) == 1
+    assert warnings(caplog) == []
     assert SECRET not in caplog.text
 
 
