@@ -1,5 +1,6 @@
 # Both test suites (tests/ and tests_ha/) and Ruff, for Python 3.14.
-pytest-homeassistant==2026.12.3
+# The extra pins habluetooth, which the test plugin patches, to a matching version.
+pytest-homeassistant[bluetooth]==2026.12.3
 pytest-cov==7.1.0
 asyncssh==2.25.0
 ruff==0.17.5
