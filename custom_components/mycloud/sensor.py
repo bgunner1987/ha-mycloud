@@ -86,24 +86,15 @@ def _disk_entities(
         via_device_id=nas_device.id,
     )
     return [
-        *(
-            entity_class(coordinator, device, disk_serial, disk_name, disk)
-            for entity_class in (
-                MyCloudDiskTempSensor,
-                MyCloudDiskHealthySensor,
-                MyCloudDiskFailedSensor,
-                MyCloudDiskOverTempSensor,
-                MyCloudDiskSizeSensor,
-            )
-        ),
-        MyCloudDiskSleepSensor(
-            coordinator,
-            device,
-            disk_serial,
-            disk_name,
-            disk,
-            coordinator.drive_device_of(disk),
-        ),
+        entity_class(coordinator, device, disk_serial, disk_name, disk)
+        for entity_class in (
+            MyCloudDiskTempSensor,
+            MyCloudDiskHealthySensor,
+            MyCloudDiskSleepSensor,
+            MyCloudDiskFailedSensor,
+            MyCloudDiskOverTempSensor,
+            MyCloudDiskSizeSensor,
+        )
     ]
 
 
@@ -579,25 +570,16 @@ class MyCloudDiskSleepSensor(MyCloudDiskOnOffSensor):
     _unique_id_key = "disk_sleep"
     _value_key = "sleep"
 
-    def __init__(
-        self,
-        coordinator: MyCloudDataUpdateCoordinator,
-        device_info: DeviceInfo,
-        serial_number: str,
-        disk_name: str,
-        disk: dict[str, Any],
-        drive_device: str | None = None,
-    ) -> None:
-        """Remember the device path the power probe reports the state for."""
-        super().__init__(coordinator, device_info, serial_number, disk_name, disk)
-        self._drive_device = drive_device
-
     @property
     def _power_state(self) -> str | None:
         """Return the last confirmed state of the SSH power probe."""
-        if self._drive_device is None:
+        if (disk := self._disk) is None:
             return None
-        return self.coordinator.visible_power_states.get(self._drive_device)
+        # The NAS may give the disk another path (sda, sdc) while this runs.
+        drive_device = self.coordinator.drive_device_of(disk)
+        if drive_device is None:
+            return None
+        return self.coordinator.visible_power_states.get(drive_device)
 
     @property
     @override

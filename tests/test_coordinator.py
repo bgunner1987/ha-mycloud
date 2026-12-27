@@ -25,8 +25,8 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 SAMPLE_DATA = {
     "system_info": {
         "disks": [
-            {"name": "1", "sn": "test", "temp": 31, "sleep": False},
-            {"name": "2", "sn": "test2", "temp": 32, "sleep": False},
+            {"name": "sda", "sn": "test", "temp": 31, "sleep": False},
+            {"name": "sdc", "sn": "test2", "temp": 32, "sleep": False},
         ],
         "volumes": [{"id": "vol1", "size": 100}],
         "size": {"total": 100, "used": 25, "unused": 75},
@@ -672,7 +672,7 @@ async def test_fast_probe_observes_short_phases_and_refreshes_values_and_timesta
     probe = TimelineProbe()
     coordinator, store = make_coordinator(api, probe)
     assert coordinator.update_interval is None
-    sensor = MyCloudDiskTempSensor(coordinator, {}, "test", "Disk", {"name": "1"})
+    sensor = MyCloudDiskTempSensor(coordinator, {}, "test", "Disk", {"name": "sda"})
     records = {}
     interval = 60
     for seconds in range(0, 481, interval):

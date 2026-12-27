@@ -20,7 +20,7 @@ from custom_components.mycloud.const import (
 from custom_components.mycloud.diagnostics import async_get_config_entry_diagnostics
 from custom_components.mycloud.power_probe import PowerProbeError
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import MATCH_ALL, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import (
     device_registry as dr,
@@ -340,6 +340,55 @@ async def test_new_disk_appears_with_the_wake_snapshot_only_if_configured(
     # The replaced disk no longer follows the power state of its old slot.
     assert hass.states.get("sensor.test_nas_disk_sda_sleeping").state == STATE_UNAVAILABLE
     assert nas.calls == FULL_SNAPSHOT
+
+
+async def test_sleeping_follows_the_disk_when_the_nas_swaps_the_paths(
+    hass: HomeAssistant, hass_storage, nas: FakeNAS, probe: FakeProbe,
+    clock: LoopClock, sleep_aware_entry: MockConfigEntry,
+) -> None:
+    store_cache(hass_storage, sleep_aware_entry)
+    probe.states = dict(ALL_STANDBY)
+    await _setup(hass, sleep_aware_entry, clock)
+    # The NAS restarts and gives each disk the path of the other one.
+    nas.snapshot["system_info"]["disks"] = [
+        make_disk("sda", "DISK-sdc"), make_disk("sdc", "DISK-sda"),
+    ]
+    probe.states = dict(ALL_ACTIVE)
+    await clock.next_cycle(hass)
+    probe.states = {**ALL_ACTIVE, "/dev/sda": "standby"}
+    await clock.next_cycle(hass)
+    registry = er.async_get(hass)
+    states = {
+        serial: hass.states.get(
+            registry.async_get_entity_id("sensor", DOMAIN, f"{serial}_disk_sleep")
+        ).state
+        for serial in ("DISK-sda", "DISK-sdc")
+    }
+    assert states == {"DISK-sda": "off", "DISK-sdc": "on"}
+
+    # A disk at a path that is not configured has no known power state.
+    nas.snapshot["system_info"]["disks"][1]["name"] = "sdd"
+    probe.states = dict(ALL_STANDBY)
+    await clock.next_cycle(hass)
+    probe.states = dict(ALL_ACTIVE)
+    await clock.next_cycle(hass)
+    entity_id = registry.async_get_entity_id("sensor", DOMAIN, "DISK-sda_disk_sleep")
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+
+async def test_only_the_probe_sensor_records_its_attributes(
+    hass: HomeAssistant, hass_storage, nas: FakeNAS, probe: FakeProbe,
+    clock: LoopClock, sleep_aware_entry: MockConfigEntry,
+) -> None:
+    """The attributes change every few seconds and would fill the database."""
+    store_cache(hass_storage, sleep_aware_entry)
+    await _setup(hass, sleep_aware_entry, clock)
+    recorded = [
+        state.entity_id
+        for state in hass.states.async_all("sensor")
+        if MATCH_ALL not in state.state_info["unrecorded_attributes"]
+    ]
+    assert recorded == [PROBE_SENSOR]
 
 
 async def test_probe_sensor_joins_the_nas_device(

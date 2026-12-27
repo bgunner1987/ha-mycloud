@@ -93,7 +93,7 @@ async def test_error_diagnostics_on_unavailable_system_sensors(cause, expected, 
     coordinator, store = make_coordinator(api, probe)
     cpu = MyCloudCPUSensor(coordinator, {}, "test", "NAS")
     memory = MyCloudMemorySensor(coordinator, {}, "test", "NAS")
-    sleeping = MyCloudDiskSleepSensor(coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda")
+    sleeping = MyCloudDiskSleepSensor(coordinator, {}, "test", "Disk", {"name": "sda"})
     for failure_count in range(1, 4):
         with caplog.at_level(logging.INFO):
             coordinator.data = await coordinator._async_update_data()
@@ -147,7 +147,7 @@ async def test_repeated_timeout_keeps_confirmed_state_but_api_gate_stays_closed(
     probe = CommandTimeoutProbe(ALL_ACTIVE)
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
 
     with caplog.at_level(logging.DEBUG):
@@ -218,7 +218,7 @@ async def test_security_failure_keeps_display_state_but_is_diagnosed_and_blocked
     probe = ErrorProbe(None)
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     api_calls_after_success = list(api.calls)
@@ -255,7 +255,7 @@ async def test_conclusive_state_then_unknown_keeps_per_drive_display(
     )
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     api_calls_after_conclusive = list(api.calls)
@@ -287,7 +287,7 @@ async def test_unknown_without_any_confirmed_state_is_unavailable():
     )
     coordinator, _ = make_coordinator(FakeAPI(), probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
 
     coordinator.data = await coordinator._async_update_data()
@@ -308,10 +308,10 @@ async def test_unknown_drive_retains_its_state_while_conclusive_peer_updates():
     )
     coordinator, _ = make_coordinator(api, probe)
     sda = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk 1", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk 1", {"name": "sda"}
     )
     sdc = MyCloudDiskSleepSensor(
-        coordinator, {}, "test2", "Disk 2", {"name": "2"}, "/dev/sdc"
+        coordinator, {}, "test2", "Disk 2", {"name": "sdc"}
     )
     coordinator.data = await coordinator._async_update_data()
 
@@ -378,7 +378,7 @@ async def test_unknown_recovers_immediately_to_new_conclusive_state(
     )
     coordinator, _ = make_coordinator(FakeAPI(), probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     assert not sleeping.available
@@ -405,7 +405,7 @@ async def test_repeated_unknown_never_changes_confirmed_sleeping_state():
     )
     coordinator, _ = make_coordinator(api, probe)
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
     coordinator.data = await coordinator._async_update_data()
     api_calls = list(api.calls)
@@ -430,7 +430,7 @@ async def test_probe_error_after_restart_keeps_api_cache_but_no_power_state():
     )
     cpu = MyCloudCPUSensor(coordinator, {}, "test", "NAS")
     sleeping = MyCloudDiskSleepSensor(
-        coordinator, {}, "test", "Disk", {"name": "1"}, "/dev/sda"
+        coordinator, {}, "test", "Disk", {"name": "sda"}
     )
 
     coordinator.data = await coordinator._async_update_data()
