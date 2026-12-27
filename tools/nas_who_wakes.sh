@@ -3,7 +3,10 @@
 #
 # Run it on the NAS over SSH as root:
 #   sh nas_who_wakes.sh [minutes]        default 65; runs in the background
-# It prints how to read the report and how to end it early.
+#   sh nas_who_wakes.sh test             only checks that the kernel log works here
+# It prints how to read the report and how to end it early. Before it starts, it reads
+# one block from a disk and looks for that read in the kernel log. It also counts the
+# accesses in /proc/diskstats, so that an empty report means that there were none.
 #
 # It switches on the kernel's own access log (vm.block_dump) and restores the old
 # value at the end; a restart of the NAS also resets it. Nothing else is changed and
@@ -13,8 +16,9 @@
 # My Cloud OS 5 ships BusyBox 1.30. Its awk takes "name (" for a function call,
 # so never put a bracket after a variable name when joining text.
 
-MINUTES=${1:-65}
-case $MINUTES in ''|*[!0-9]*) echo "Aufruf: sh nas_who_wakes.sh [Minuten]"; exit 2;; esac
+MINUTES=${1:-65}; ONLY_TEST=
+[ "$MINUTES" = test ] && { ONLY_TEST=1; MINUTES=0; }
+case $MINUTES in ''|*[!0-9]*) echo "Aufruf: sh nas_who_wakes.sh [Minuten|test]"; exit 2;; esac
 PROC=${MYCLOUD_CHECK_PROC:-/proc}          # replaced in tests
 KMSG=${MYCLOUD_CHECK_KMSG:-/dev/kmsg}      # replaced in tests
 SECONDS_TOTAL=${MYCLOUD_CHECK_SECONDS:-$((MINUTES * 60))}
@@ -39,21 +43,6 @@ REPORT=$BASE/mycloud_wer_weckt.txt
 WORK=$BASE/mycloud_wer_weckt.d
 mkdir -p -m 700 "$WORK" || exit 1
 
-if [ -z "$MYCLOUD_CHECK_BACKGROUND" ]; then
-    [ -f "$0" ] || { echo "Dafuer muss das Script als Datei auf der NAS liegen."; exit 2; }
-    if [ -s "$WORK/pid" ] && kill -0 "$(cat "$WORK/pid")" 2>/dev/null; then
-        echo "Es laeuft schon eine Messung."; exit 1
-    fi
-    echo "Die Messung laeuft noch, bitte spaeter noch einmal nachsehen." > "$REPORT"
-    ( trap '' HUP; MYCLOUD_CHECK_BACKGROUND=1 exec sh "$0" "$MINUTES" < /dev/null > /dev/null 2>&1 ) &
-    echo $! > "$WORK/pid"
-    echo "Die Messung laeuft jetzt $MINUTES Minuten im Hintergrund. Du kannst das Fenster schliessen."
-    echo "Danach anzeigen:   cat $REPORT"
-    echo "Frueher beenden:   kill \$(cat $WORK/pid)"
-    exit 0
-fi
-
-trap '' HUP
 OLD=$(cat "$SWITCH")
 
 # Which file share process serves which computer: "pid ip"
@@ -78,7 +67,7 @@ share_clients() {
 # Copies what is in the kernel log now. The read never ends by itself, so end it, with
 # KILL because it ignores TERM when this runs in finish.
 kernel_log() {
-    cat "$KMSG" > "$WORK/log" 2>/dev/null &
+    cat "$KMSG" > "$WORK/log" 2> "$WORK/error" &
     reader=$!
     sleep 1
     kill -9 $reader 2>/dev/null
@@ -95,6 +84,36 @@ collect() {
             print int(h[3] / 1000000) "|" text >> notes
     }
     END { print last, new + 0 }' "$WORK/log"
+}
+
+# "disk reads writes" since the start of the NAS, counted by the kernel for every access
+disk_counters() {
+    awk '$3 ~ /^sd[a-z]$/ { print $3, $4, $8 }' "$PROC/diskstats"
+}
+
+# Reads a block that is hardly in memory, and looks for that read in the kernel log
+self_test() {
+    trap 'echo "$OLD" > "$SWITCH"; exit 130' INT TERM HUP
+    disk=$(disk_counters | awk 'NR == 1 { print $1 }')
+    up=$(cut -d. -f1 "$PROC/uptime")
+    echo "Selbsttest: liest einen Block von ${disk:-?}, das kann die Platte kurz wecken ..."
+    echo 1 > "$SWITCH"
+    for try in 1 2; do                      # twice, in case the first block was in memory
+        dd if="/dev/$disk" of=/dev/null bs=4096 count=1 skip=$(((up * 97 + try * 7919) % 500000)) 2> "$WORK/report"
+    done
+    kernel_log
+    echo "$OLD" > "$SWITCH"
+    trap - INT TERM HUP
+    if grep -q "([0-9]*): READ block [0-9]* on $disk" "$WORK/log"; then
+        echo "Selbsttest: in Ordnung, das Protokoll zeigt Zugriffe auf die Platten."
+        return 0
+    fi
+    echo "Selbsttest: NICHT in Ordnung, das Protokoll zeigt den Zugriff nicht. Es wurde nichts gestartet."
+    echo "Bitte schick mir diese Zeilen:"
+    echo "Kernel $(cat "$PROC/sys/kernel/osrelease"), printk $(cat "$PROC/sys/kernel/printk"), $(wc -l < "$WORK/log") Zeilen"
+    cat "$WORK/error" "$WORK/report"
+    grep -v '^ ' "$WORK/log" | tail -n 4 | cut -c1-160
+    return 1
 }
 
 finish() {
@@ -134,19 +153,50 @@ finish() {
             count[what]++; end = t; next
         }
         { client[$1] = $2 }
-        END { show(); if (!groups) print "\nKeine Zugriffe auf die Platten." }' "$WORK/share" "$WORK/notes"
+        END { show(); if (!groups) print "\nDas Protokoll nennt keine Zugriffe auf die Platten." }' "$WORK/share" "$WORK/notes"
         echo
+        # The counters see every access. List those that the log does not explain.
+        awk -v clock="$CLOCK" -v zero="$zero" -v first="$first" '
+        FILENAME == ARGV[1] { t = $0; sub(/\|.*/, "", t); known[int((t - zero) / 10)] = 1; next }
+        {
+            total++; rel = $1 - first; b = int(rel / 10)
+            if ((b - 2) in known || (b - 1) in known || b in known || (b + 1) in known) next
+            s = int(clock + rel) % 86400; text = $0; sub(/^[0-9]+ /, "", text)
+            line[++n] = sprintf("   %02d:%02d:%02d  ", s / 3600, (s % 3600) / 60, s % 60) text
+        }
+        END {
+            print "Gegenprobe: Die Zaehler der Platten stiegen in " total + 0 " Abschnitten von 10 Sekunden."
+            if (n) print "Davon ohne Eintrag im Protokoll: " n
+            for (i = n > 30 ? n - 29 : 1; i <= n; i++) print line[i]
+        }' "$WORK/notes" "$WORK/disks"
         echo "Geraete mit Windows-Freigabe: $(cut -d' ' -f2 "$WORK/share" | grep '\.' | sort -u | tr '\n' ' ')"
         echo "==================== Ende des Berichts ===================="
     } > "$WORK/report" 2>&1
     cat "$WORK/report" > "$REPORT"
-    for file in log notes fd share report pid; do : > "$WORK/$file"; done
+    for file in log error notes disks before now fd share report pid; do : > "$WORK/$file"; done
     exit 0
 }
 
+if [ -z "$MYCLOUD_CHECK_BACKGROUND" ]; then
+    [ -f "$0" ] || { echo "Dafuer muss das Script als Datei auf der NAS liegen."; exit 2; }
+    if [ -s "$WORK/pid" ] && kill -0 "$(cat "$WORK/pid")" 2>/dev/null; then
+        echo "Es laeuft schon eine Messung."; exit 1
+    fi
+    self_test || exit 1
+    [ -z "$ONLY_TEST" ] || exit 0
+    echo "Die Messung laeuft noch, bitte spaeter noch einmal nachsehen." > "$REPORT"
+    ( trap '' HUP; MYCLOUD_CHECK_BACKGROUND=1 exec sh "$0" "$MINUTES" < /dev/null > /dev/null 2>&1 ) &
+    echo $! > "$WORK/pid"
+    echo "Die Messung laeuft jetzt $MINUTES Minuten im Hintergrund. Du kannst das Fenster schliessen."
+    echo "Danach anzeigen:   cat $REPORT"
+    echo "Frueher beenden:   kill \$(cat $WORK/pid)"
+    exit 0
+fi
+
+trap '' HUP
 BEGIN=$(date +%H:%M:%S)
 CLOCK=$(echo "$BEGIN" | awk -F: '{print $1 * 3600 + $2 * 60 + $3}')
-echo "pid ip" > "$WORK/share"; : > "$WORK/notes"; paused=0; pause=0; polls=0; last=0
+echo "pid ip" > "$WORK/share"; : > "$WORK/notes"; : > "$WORK/disks"; paused=0; pause=0; polls=0; last=0
 
 # The kernel log has its own clock. A line of our own tells where it stands now.
 MARK="mycloud_wer_weckt $$"
@@ -157,6 +207,7 @@ set -- $(awk -v mark="$MARK" '/^[0-9]+,[0-9]+,[0-9]+/ { split($0, h, ","); n = h
 first=$(cut -d. -f1 "$PROC/uptime")
 last=${1:-0}; zero=${2:-$first}
 share_clients
+disk_counters > "$WORK/before"
 trap finish INT TERM
 echo 1 > "$SWITCH"
 
@@ -171,6 +222,11 @@ while :; do
     fi
     polls=$((polls + 1)); [ $((polls % 6)) -eq 0 ] && share_clients
     up=$(cut -d. -f1 "$PROC/uptime")
+    disk_counters > "$WORK/now"
+    awk -v up="$up" 'FILENAME == ARGV[1] { r[$1] = $2; w[$1] = $3; next }
+        $2 != r[$1] || $3 != w[$1] { text = text " " $1 "[" $2 - r[$1] "R/" $3 - w[$1] "W]" }
+        END { if (text != "") print up text }' "$WORK/before" "$WORK/now" >> "$WORK/disks"
+    cat "$WORK/now" > "$WORK/before"
     [ $((up - first)) -ge "$SECONDS_TOTAL" ] && break
 done
 finish

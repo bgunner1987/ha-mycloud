@@ -24,6 +24,9 @@ if [ $((up / 900)) -gt $((old / 900)) ] && [ "$(cat "$NAS/proc/sys/vm/block_dump
     log $((up + 5)) 'jbd2/md1-8(9): WRITE block 2048 on md1 (8 sectors)'
     log $((up + 5)) 'jbd2/md1-8(9): WRITE block 2056 on md1 (8 sectors)'
 fi
+if [ $((up / 700)) -gt $((old / 700)) ] && [ -n "$UNLOGGED" ]; then
+    echo "8 0 sda $((up + 9)) 0 0 0 0 0 0 0" > "$NAS/proc/diskstats"
+fi
 [ -z "$REAL_WAIT" ] || exec /bin/sleep "$REAL_WAIT"
 """
 
@@ -33,16 +36,26 @@ case $1 in */kmsg) /bin/cat "$1"; exec /bin/sleep 60;; esac
 exec /bin/cat "$@"
 """
 
+# The read of the self-test, which the kernel logs unless SILENT is set
+FAKE_DD = """#!/bin/sh
+[ -n "$SILENT" ] || [ "$(cat "$NAS/proc/sys/vm/block_dump")" != 1 ] ||
+    echo "7,7,1040000000,-;dd(3): READ block 800 on sda (8 sectors)" >> "$NAS/kmsg"
+echo "1+0 records in" >&2
+"""
+
 
 @pytest.fixture
 def nas(tmp_path):
-    for folder in ("proc/net", "proc/sys/vm", "proc/7/fd", "bin", "ram", "disk"):
+    for folder in ("proc/net", "proc/sys/vm", "proc/sys/kernel", "proc/7/fd", "bin", "ram", "disk"):
         (tmp_path / folder).mkdir(parents=True)
     (tmp_path / "proc/uptime").write_text("1000.00 0\n")
     (tmp_path / "proc/sys/vm/block_dump").write_text("0\n")
     (tmp_path / "proc/mounts").write_text(
         f"rootfs / rootfs rw 0 0\ntmpfs {tmp_path}/ram tmpfs rw 0 0\n/dev/md1 {tmp_path}/disk ext4 rw 0 0\n"
     )
+    (tmp_path / "proc/diskstats").write_text("8 0 sda 5 0 0 0 7 0 0 0\n9 1 md1 5 0 0 0 7 0 0 0\n")
+    (tmp_path / "proc/sys/kernel/osrelease").write_text("4.14.22\n")
+    (tmp_path / "proc/sys/kernel/printk").write_text("4 4 1 7\n")
     (tmp_path / "proc/7/comm").write_text("smbd\n")
     (tmp_path / "proc/7/fd/9").symlink_to("socket:[7777]")
     (tmp_path / "proc/net/tcp").write_text(
@@ -53,7 +66,7 @@ def nas(tmp_path):
         "7,5,900000000,-;old(1): WRITE block 1 on md1 (8 sectors)\n 7,6 continued\n7,7,1040000000,-;now\n"
     )
     (tmp_path / "seq").write_text("8\n")
-    for name, text in {"sleep": FAKE_SLEEP, "cat": FAKE_CAT}.items():
+    for name, text in {"sleep": FAKE_SLEEP, "cat": FAKE_CAT, "dd": FAKE_DD}.items():
         (tmp_path / "bin" / name).write_text(text)
         (tmp_path / "bin" / name).chmod(0o755)
     env = {
@@ -91,6 +104,8 @@ def test_names_program_file_and_computer(nas):
     assert "old: " not in report  # from before the start
     assert "flash.db" not in report  # not on the disks
     assert "awk" not in report
+    assert "dd: " not in report  # the self-test itself
+    assert "stiegen in 0 Abschnitten" in report
     assert (root / "proc/sys/vm/block_dump").read_text() == "0\n"
     assert list((root / "disk").iterdir()) == []
 
@@ -114,6 +129,35 @@ def test_ending_early_restores_the_kernel_setting(nas):
         os.kill(pid, signal.SIGTERM)
     assert "Ende des Berichts" in wait_for(report, "Ende des Berichts")
     assert switch.read_text() == "0\n"
+
+
+def test_lists_accesses_that_the_log_does_not_explain(nas):
+    root, env = nas
+    env = {**env, "UNLOGGED": "1", "MYCLOUD_CHECK_SECONDS": "600"}
+    subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, timeout=10, check=True)
+    report = wait_for(root / "ram/mycloud_wer_weckt.txt", "Ende des Berichts")
+    assert "Das Protokoll nennt keine Zugriffe" in report
+    assert "stiegen in 1 Abschnitten" in report
+    assert "Davon ohne Eintrag im Protokoll: 1\n" in report
+    assert re.search(r"^   \d\d:\d\d:\d\d  +sda\[\d+R/-?\d+W\]$", report, re.MULTILINE)
+
+
+@pytest.mark.parametrize(("silent", "code", "text"), [("", 0, "in Ordnung"), ("1", 1, "4.14.22")])
+def test_self_test_shows_whether_the_log_works(nas, silent, code, text):
+    root, env = nas
+    result = subprocess.run(
+        ["sh", str(SCRIPT), "test"],
+        env={**env, "SILENT": silent},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == code, result.stderr
+    assert text in result.stdout
+    assert ("NICHT in Ordnung" in result.stdout) == bool(silent)
+    assert (root / "proc/sys/vm/block_dump").read_text() == "0\n"
+    assert not (root / "ram/mycloud_wer_weckt.txt").exists()
 
 
 def test_stops_when_the_kernel_cannot_do_it(nas):
