@@ -10,3 +10,7 @@ combine-as-imports = true
 force-sort-within-sections = true
 known-first-party = ["homeassistant"]
 split-on-trailing-comma = false
+
+[lint.per-file-ignores]
+# Runs on the NAS, whose Python can be too old for f-strings.
+"tools/nas_file_watch.py" = ["UP031"]
