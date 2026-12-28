@@ -219,7 +219,7 @@ sh /tmp/check.sh 480 hintergrund
 cat /tmp/mycloud_sleep_report.txt
 ```
 
-If the report shows accesses without naming a program, run `python3 nas_file_watch.py` from the same folder on the NAS (as root). After a self-test it runs for 65 minutes in the background. It lists what changed on the disks lately and names the program, the computer and the file behind each access after a rest. To do so it looks through all folders at the start and at the end, which wakes the disks. It changes no setting. This report can contain file names.
+If the report shows accesses without naming a program, run `python3 nas_file_watch.py` from the same folder on the NAS (as root). After a self-test it runs for 65 minutes in the background. It lists what changed on the disks lately and names the program, the computer and the file behind each access after a rest. To do so it looks through all folders at the start and at the end, which wakes the disks. It changes no setting. The kernel of My Cloud OS 5 on the EX2 Ultra lacks the needed fanotify; there the script says so and only lists the changes. This report can contain file names.
 
 `nas_sleep_check.sh` only reads, changes no setting and keeps its notes in RAM. The report contains no passwords, file names or public IP addresses, but it does list local IP addresses, running programs and scheduled jobs.
 
